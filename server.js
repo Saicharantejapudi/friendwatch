@@ -1254,6 +1254,106 @@ io.on('connection', (socket) => {
     if (typeof callback === 'function') callback({ success: true });
   });
 
+  // Host control: Hand off host role to another participant without leaving
+  socket.on('transfer-host', ({ targetSocketId }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+
+    if (room.hostId !== socket.user.id) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Only the current host can transfer host role.' });
+      return;
+    }
+
+    if (targetSocketId === socket.id) {
+      if (typeof callback === 'function') callback({ success: false, error: 'You are already the host.' });
+      return;
+    }
+
+    const targetParticipant = room.participants.get(targetSocketId);
+    if (!targetParticipant) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Participant not found.' });
+      return;
+    }
+
+    const currentHostParticipant = room.participants.get(socket.id);
+    if (currentHostParticipant) currentHostParticipant.isHost = false;
+    targetParticipant.isHost = true;
+
+    room.hostId = targetParticipant.userId;
+    room.hostUsername = targetParticipant.username;
+    room.hostSocketId = targetSocketId;
+
+    if (room.isScreenSharing) {
+      room.isScreenSharing = false;
+      room.screenSharingPeerId = null;
+      io.to(currentRoomId).emit('screen-share-stopped');
+    }
+
+    console.log(`[Host Transfer] ${socket.user.username} transferred host to ${targetParticipant.username} in ${currentRoomId}`);
+
+    io.to(currentRoomId).emit('host-changed', {
+      newHostSocketId: targetSocketId,
+      newHostUserId: targetParticipant.userId,
+      newHostUsername: targetParticipant.username
+    });
+
+    io.to(currentRoomId).emit('chat-message', {
+      id: 'sys_' + Date.now(),
+      isSystem: true,
+      text: `${socket.user.username} made ${targetParticipant.username} the Host of the party.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+
+    if (typeof callback === 'function') callback({ success: true });
+  });
+
+  // Host control: Force-mute a participant's microphone
+  socket.on('host-mute-participant', ({ targetSocketId }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+
+    if (room.hostId !== socket.user.id) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Only the host can mute participants.' });
+      return;
+    }
+
+    if (targetSocketId === socket.id) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Cannot remote-mute yourself.' });
+      return;
+    }
+
+    const targetParticipant = room.participants.get(targetSocketId);
+    if (!targetParticipant) {
+      if (typeof callback === 'function') callback({ success: false, error: 'Participant not found.' });
+      return;
+    }
+
+    targetParticipant.isMuted = true;
+
+    io.to(targetSocketId).emit('force-mute', {
+      byHost: socket.user.username
+    });
+
+    io.to(currentRoomId).emit('participant-media-status', {
+      socketId: targetSocketId,
+      isMuted: true,
+      isCameraOff: targetParticipant.isCameraOff
+    });
+
+    io.to(currentRoomId).emit('chat-message', {
+      id: 'sys_' + Date.now(),
+      isSystem: true,
+      text: `Host ${socket.user.username} muted ${targetParticipant.username}.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+
+    if (typeof callback === 'function') callback({ success: true });
+  });
+
   // Host security control: Toggle lock room
   socket.on('toggle-lock-room', (callback) => {
     const currentRoomId = socket.data.currentRoomId;

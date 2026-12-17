@@ -222,6 +222,7 @@ export default function App() {
   const [mainStageView, setMainStageView] = useState('auto'); // 'auto' | 'screen' | 'pin'
   const [videoFitMode, setVideoFitMode] = useState('contain'); // 'contain' (Fit) | 'cover' (Fill) | 'fill' (Stretch)
   const [fitModeToast, setFitModeToast] = useState(null);
+  const [hostNoticeToast, setHostNoticeToast] = useState(null);
   const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(320); // in pixels (default: 320px)
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
@@ -1452,6 +1453,16 @@ export default function App() {
     socket.off('host-changed');
     socket.on('host-changed', ({ newHostUserId }) => {
       const isNowHost = currentUser?.id === newHostUserId;
+      if (!isNowHost && screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach(t => {
+          t.onended = null;
+          t.stop();
+        });
+        setScreenStream(null);
+        setIsScreenSharing(false);
+        setScreenAudioAlert(false);
+        if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
+      }
       setRoomState(prev => ({
         ...prev,
         isHost: isNowHost,
@@ -1460,6 +1471,18 @@ export default function App() {
           isHost: p.userId === newHostUserId
         }))
       }));
+    });
+
+    socket.off('force-mute');
+    socket.on('force-mute', ({ byHost }) => {
+      const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+      if (audioTrack) {
+        audioTrack.enabled = false;
+      }
+      setIsMicMuted(true);
+      socket.emit('media-status-change', { isMuted: true });
+      setHostNoticeToast(`Host ${byHost} muted your microphone`);
+      setTimeout(() => setHostNoticeToast(null), 3500);
     });
 
     socket.off('chat-message');
@@ -1822,6 +1845,32 @@ export default function App() {
   };
 
   /**
+   * Host transfers host role to another participant without leaving
+   */
+  const handleTransferHost = (targetSocketId, targetUsername) => {
+    if (!socketRef.current || !roomState.isHost) return;
+    if (window.confirm(`Make ${targetUsername} the new Host? Only the Host can share screen and manage the room.`)) {
+      socketRef.current.emit('transfer-host', { targetSocketId }, (res) => {
+        if (!res?.success && res?.error) {
+          alert(res.error);
+        }
+      });
+    }
+  };
+
+  /**
+   * Host mutes a noisy participant remotely
+   */
+  const handleHostMuteParticipant = (targetSocketId) => {
+    if (!socketRef.current || !roomState.isHost) return;
+    socketRef.current.emit('host-mute-participant', { targetSocketId }, (res) => {
+      if (!res?.success && res?.error) {
+        alert(res.error);
+      }
+    });
+  };
+
+  /**
    * Host toggles room lock
    */
   const handleToggleLockRoom = () => {
@@ -1923,6 +1972,7 @@ export default function App() {
     setMainStageView('auto');
     setConnectionStatus('connected');
     setAutoplayBlocked(false);
+    setHostNoticeToast(null);
     setParticipantAudioSettings({});
     setOpenParticipantMenuId(null);
     setVirtualBgMode('off');
@@ -3294,6 +3344,14 @@ export default function App() {
               </div>
             )}
 
+            {/* Host Action Toast (e.g., Remote Mute Notice) */}
+            {hostNoticeToast && (
+              <div className="absolute top-16 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-rose-950/95 border border-rose-500/60 text-rose-100 text-xs font-semibold backdrop-blur-md shadow-2xl animate-fade-in z-30 flex items-center gap-2">
+                <MicOff className="w-4 h-4 text-rose-400" />
+                <span>{hostNoticeToast}</span>
+              </div>
+            )}
+
             {/* Audio Alert Banner if Host Forgot to Check "Share Audio" */}
             {screenAudioAlert && roomState.isHost && isScreenSharing && (
               <div className="absolute top-16 left-4 right-4 z-20 bg-amber-500/95 text-slate-950 p-4 rounded-xl shadow-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-amber-300 backdrop-blur-md animate-fade-in">
@@ -4390,8 +4448,32 @@ export default function App() {
                             </div>
                           )}
 
-                          {/* Top Action Buttons: Kick (Host only) + Pin */}
+                          {/* Top Action Buttons: Host Mute, Make Host, Kick + Pin */}
                           <div className="absolute top-1 right-1 flex items-center gap-1 z-10">
+                            {roomState.isHost && !participant.isMuted && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleHostMuteParticipant(participant.socketId);
+                                }}
+                                title={`Mute ${participant.username}`}
+                                className="p-1 rounded bg-black/60 hover:bg-amber-600/90 text-slate-300 hover:text-white transition backdrop-blur-xs cursor-pointer"
+                              >
+                                <MicOff className="w-3 h-3 text-amber-400 hover:text-white" />
+                              </button>
+                            )}
+                            {roomState.isHost && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleTransferHost(participant.socketId, participant.username);
+                                }}
+                                title={`Make ${participant.username} Host`}
+                                className="p-1 rounded bg-black/60 hover:bg-amber-500/90 text-slate-300 hover:text-white transition backdrop-blur-xs cursor-pointer"
+                              >
+                                <Crown className="w-3 h-3 text-amber-400 hover:text-white" />
+                              </button>
+                            )}
                             {roomState.isHost && (
                               <button
                                 onClick={(e) => {
