@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.4.0",
     "autoprefixer": "^10.6.1",
     "friendwatch": "file:..",
     "lucide-react": "^1.49.0",
