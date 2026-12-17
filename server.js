@@ -589,6 +589,109 @@ function destroyRoomIfEmpty(room) {
   return false;
 }
 
+function createDefaultSyncedMedia() {
+  return {
+    active: false,
+    type: null,
+    url: null,
+    videoId: null,
+    isPlaying: false,
+    currentTime: 0,
+    playbackRate: 1,
+    updatedAt: 0
+  };
+}
+
+function getSyncedMediaSnapshot(room) {
+  if (!room?.syncedMedia?.active) {
+    return createDefaultSyncedMedia();
+  }
+  const m = room.syncedMedia;
+  const elapsedSec = m.isPlaying && m.updatedAt
+    ? Math.max(0, (Date.now() - m.updatedAt) / 1000) * (m.playbackRate || 1)
+    : 0;
+  return {
+    ...m,
+    currentTime: (m.currentTime || 0) + elapsedSec,
+    updatedAt: Date.now()
+  };
+}
+
+function clearSyncedMediaForRoom(room, { announce = false } = {}) {
+  if (!room?.syncedMedia?.active) return;
+  room.syncedMedia = createDefaultSyncedMedia();
+  io.to(room.roomId).emit('synced-media-stopped');
+  if (announce) {
+    io.to(room.roomId).emit('chat-message', {
+      id: 'sys_' + Date.now(),
+      isSystem: true,
+      text: 'Synced video playback has ended.',
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+  }
+}
+
+// Validates and classifies a host-provided watch-together URL into YouTube or direct HTML5 video
+function parseSyncedMediaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    return { error: 'Please enter a valid video URL.' };
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return { error: 'Video URL is empty or too long.' };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { error: 'Please enter a valid http:// or https:// URL.' };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { error: 'Only http:// and https:// URLs are supported.' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isYoutubeHost =
+    host === 'youtu.be' ||
+    host === 'www.youtu.be' ||
+    host === 'youtube.com' ||
+    host === 'www.youtube.com' ||
+    host === 'm.youtube.com' ||
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com' ||
+    host === 'www.youtube-nocookie.com';
+
+  if (isYoutubeHost) {
+    let videoId = null;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (host.includes('youtu.be')) {
+      videoId = segments[0] || null;
+    } else if (parsed.searchParams.get('v')) {
+      videoId = parsed.searchParams.get('v');
+    } else if (['shorts', 'live', 'embed', 'v'].includes(segments[0])) {
+      videoId = segments[1] || null;
+    }
+
+    if (!videoId || !/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      return { error: 'Could not extract a valid 11-character YouTube video ID from that link.' };
+    }
+
+    return {
+      type: 'youtube',
+      videoId,
+      url: `https://www.youtube.com/watch?v=${videoId}`
+    };
+  }
+
+  return {
+    type: 'video',
+    videoId: null,
+    url: parsed.toString()
+  };
+}
+
 function finalizeParticipantDeparture(room, socketId, { announce = true } = {}) {
   if (!room) return;
   const leavingParticipant = room.participants.get(socketId);
@@ -623,6 +726,7 @@ function finalizeParticipantDeparture(room, socketId, { announce = true } = {}) 
       room.screenSharingPeerId = null;
       io.to(room.roomId).emit('screen-share-stopped');
     }
+    clearSyncedMediaForRoom(room, { announce: false });
 
     if (room.participants.size > 0) {
       const entries = Array.from(room.participants.entries());
@@ -688,6 +792,7 @@ io.on('connection', (socket) => {
         hostSocketId: socket.id,
         isScreenSharing: false,
         screenSharingPeerId: null,
+        syncedMedia: createDefaultSyncedMedia(),
         participants: new Map(),
         pendingRequests: new Map(),
         disconnectTimers: new Map(),
@@ -774,6 +879,7 @@ io.on('connection', (socket) => {
             isLocked: !!room.isLocked,
             isScreenSharing: room.isScreenSharing,
             screenSharingPeerId: room.screenSharingPeerId,
+            syncedMedia: getSyncedMediaSnapshot(room),
             participants: Array.from(room.participants.values())
           });
         }
@@ -990,6 +1096,7 @@ io.on('connection', (socket) => {
             isLocked: !!room.isLocked,
             isScreenSharing: room.isScreenSharing,
             screenSharingPeerId: room.screenSharingPeerId,
+            syncedMedia: getSyncedMediaSnapshot(room),
             participants: Array.from(room.participants.values())
           });
         }
@@ -1057,6 +1164,7 @@ io.on('connection', (socket) => {
             isLocked: !!room.isLocked,
             isScreenSharing: room.isScreenSharing,
             screenSharingPeerId: room.screenSharingPeerId,
+            syncedMedia: getSyncedMediaSnapshot(room),
             participants: Array.from(room.participants.values())
           });
         }
@@ -1151,6 +1259,7 @@ io.on('connection', (socket) => {
         isLocked: !!room.isLocked,
         isScreenSharing: room.isScreenSharing,
         screenSharingPeerId: room.screenSharingPeerId,
+        syncedMedia: getSyncedMediaSnapshot(room),
         participants: Array.from(room.participants.values())
       });
 
@@ -1290,6 +1399,7 @@ io.on('connection', (socket) => {
       room.screenSharingPeerId = null;
       io.to(currentRoomId).emit('screen-share-stopped');
     }
+    clearSyncedMediaForRoom(room, { announce: false });
 
     console.log(`[Host Transfer] ${socket.user.username} transferred host to ${targetParticipant.username} in ${currentRoomId}`);
 
@@ -1417,6 +1527,9 @@ io.on('connection', (socket) => {
     }
 
     const wasAlreadySharing = room.isScreenSharing;
+    if (room.syncedMedia?.active) {
+      clearSyncedMediaForRoom(room, { announce: false });
+    }
     room.isScreenSharing = true;
     room.screenSharingPeerId = screenPeerId;
 
@@ -1462,6 +1575,105 @@ io.on('connection', (socket) => {
       text: `Screen sharing has ended.`,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     });
+  });
+
+  // Feature 7: Host-synced YouTube / direct video playback (zero-upload watch together)
+  socket.on('set-synced-media', ({ url }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) {
+      return callback?.({ success: false, error: 'You are not in an active room.' });
+    }
+    const room = rooms.get(currentRoomId);
+    if (!room) {
+      return callback?.({ success: false, error: 'Room not found.' });
+    }
+    if (room.hostId !== socket.user.id) {
+      return callback?.({ success: false, error: 'Only the host can start synced video playback.' });
+    }
+
+    const parsed = parseSyncedMediaUrl(url);
+    if (parsed.error) {
+      return callback?.({ success: false, error: parsed.error });
+    }
+
+    // Stop active screen share first so the main stage cleanly switches to synced media
+    if (room.isScreenSharing) {
+      room.isScreenSharing = false;
+      room.screenSharingPeerId = null;
+      io.to(currentRoomId).emit('screen-share-stopped');
+    }
+
+    room.syncedMedia = {
+      active: true,
+      type: parsed.type,
+      url: parsed.url,
+      videoId: parsed.videoId,
+      isPlaying: false,
+      currentTime: 0,
+      playbackRate: 1,
+      updatedAt: Date.now()
+    };
+
+    const snapshot = getSyncedMediaSnapshot(room);
+    console.log(`[Synced Media] Host ${socket.user.username} loaded ${parsed.type} in ${currentRoomId}`);
+
+    io.to(currentRoomId).emit('synced-media-state', snapshot);
+    io.to(currentRoomId).emit('chat-message', {
+      id: 'sys_' + Date.now(),
+      isSystem: true,
+      text: `Host ${socket.user.username} loaded a synced ${parsed.type === 'youtube' ? 'YouTube video' : 'video stream'}.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+
+    callback?.({ success: true, syncedMedia: snapshot });
+  });
+
+  socket.on('stop-synced-media', () => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room || room.hostId !== socket.user.id) return;
+
+    clearSyncedMediaForRoom(room, { announce: true });
+    console.log(`[Synced Media] Host ${socket.user.username} stopped synced video in ${currentRoomId}`);
+  });
+
+  socket.on('sync-media-action', ({ action, currentTime, isPlaying, playbackRate } = {}) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room || room.hostId !== socket.user.id || !room.syncedMedia?.active) return;
+
+    if (typeof currentTime === 'number' && Number.isFinite(currentTime) && currentTime >= 0) {
+      room.syncedMedia.currentTime = currentTime;
+    }
+    if (typeof isPlaying === 'boolean') {
+      room.syncedMedia.isPlaying = isPlaying;
+    } else if (action === 'play') {
+      room.syncedMedia.isPlaying = true;
+    } else if (action === 'pause') {
+      room.syncedMedia.isPlaying = false;
+    }
+    if (typeof playbackRate === 'number' && Number.isFinite(playbackRate) && playbackRate >= 0.25 && playbackRate <= 2) {
+      room.syncedMedia.playbackRate = playbackRate;
+    }
+    room.syncedMedia.updatedAt = Date.now();
+
+    socket.to(currentRoomId).emit('synced-media-update', {
+      action: action || 'sync',
+      currentTime: room.syncedMedia.currentTime,
+      isPlaying: room.syncedMedia.isPlaying,
+      playbackRate: room.syncedMedia.playbackRate,
+      updatedAt: room.syncedMedia.updatedAt
+    });
+  });
+
+  socket.on('request-synced-media-state', (callback) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId) return callback?.({ success: false });
+    const room = rooms.get(currentRoomId);
+    if (!room) return callback?.({ success: false });
+    callback?.({ success: true, syncedMedia: getSyncedMediaSnapshot(room) });
   });
 
   socket.on('media-status-change', ({ isMuted, isCameraOff }) => {

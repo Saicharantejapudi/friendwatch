@@ -16,6 +16,7 @@ import io from 'socket.io-client';
 import Peer from 'peerjs';
 import { VirtualBackgroundProcessor, VIRTUAL_BG_PRESETS } from './virtualBackground';
 import ReactionOverlay, { REACTION_EMOJIS } from './components/ReactionOverlay';
+import SyncedMediaPlayer from './components/SyncedMediaPlayer';
 import {
   MonitorPlay,
   MonitorOff,
@@ -61,7 +62,9 @@ import {
   Sliders,
   Link2,
   Volume1,
-  Keyboard
+  Keyboard,
+  Globe,
+  X
 } from 'lucide-react';
 
 const PTT_KEY_OPTIONS = [
@@ -191,6 +194,12 @@ export default function App() {
   const [screenStream, setScreenStream] = useState(null);
   const [remoteScreenStream, setRemoteScreenStream] = useState(null);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [syncedMedia, setSyncedMedia] = useState(null);
+  const [remoteSyncSignal, setRemoteSyncSignal] = useState(null);
+  const [isSyncedUrlModalOpen, setIsSyncedUrlModalOpen] = useState(false);
+  const [syncedUrlInput, setSyncedUrlInput] = useState('');
+  const [syncedUrlError, setSyncedUrlError] = useState('');
+  const [isSubmittingSyncedUrl, setIsSubmittingSyncedUrl] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isPushToTalk, setIsPushToTalk] = useState(false);
   const [pttKey, setPttKey] = useState('Space');
@@ -1448,6 +1457,30 @@ export default function App() {
       });
     });
 
+    socket.off('synced-media-state');
+    socket.on('synced-media-state', (mediaState) => {
+      if (mediaState?.active) {
+        setSyncedMedia(mediaState);
+        setRemoteSyncSignal({ ...mediaState, nonce: Date.now() + Math.random() });
+      } else {
+        setSyncedMedia(null);
+        setRemoteSyncSignal(null);
+      }
+    });
+
+    socket.off('synced-media-update');
+    socket.on('synced-media-update', (update) => {
+      if (!update) return;
+      setSyncedMedia(prev => (prev ? { ...prev, ...update } : prev));
+      setRemoteSyncSignal({ ...update, nonce: Date.now() + Math.random() });
+    });
+
+    socket.off('synced-media-stopped');
+    socket.on('synced-media-stopped', () => {
+      setSyncedMedia(null);
+      setRemoteSyncSignal(null);
+    });
+
     socket.off('participant-media-status');
     socket.on('participant-media-status', ({ socketId, isMuted, isCameraOff }) => {
       setRoomState(prev => ({
@@ -1473,6 +1506,9 @@ export default function App() {
         setIsScreenSharing(false);
         setScreenAudioAlert(false);
         if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
+      }
+      if (!isNowHost) {
+        setIsSyncedUrlModalOpen(false);
       }
       setRoomState(prev => ({
         ...prev,
@@ -1538,6 +1574,13 @@ export default function App() {
         isLocked: !!response.isLocked,
         participants: response.participants || []
       });
+      if (response.syncedMedia?.active) {
+        setSyncedMedia(response.syncedMedia);
+        setRemoteSyncSignal({ ...response.syncedMedia, nonce: Date.now() + Math.random() });
+      } else {
+        setSyncedMedia(null);
+        setRemoteSyncSignal(null);
+      }
 
       const currentStream = localStreamRef.current;
       if (response.participants && peerRef.current) {
@@ -1631,6 +1674,13 @@ export default function App() {
                 isLocked: !!res.isLocked,
                 participants: res.participants || []
               });
+              if (res.syncedMedia?.active) {
+                setSyncedMedia(res.syncedMedia);
+                setRemoteSyncSignal({ ...res.syncedMedia, nonce: Date.now() + Math.random() });
+              } else {
+                setSyncedMedia(null);
+                setRemoteSyncSignal(null);
+              }
               // Reconcile any missing WebRTC calls
               if (res.participants && peerRef.current) {
                 res.participants.forEach(p => {
@@ -1805,6 +1855,13 @@ export default function App() {
         isLocked: !!response.isLocked,
         participants: response.participants || []
       });
+      if (response.syncedMedia?.active) {
+        setSyncedMedia(response.syncedMedia);
+        setRemoteSyncSignal({ ...response.syncedMedia, nonce: Date.now() + Math.random() });
+      } else {
+        setSyncedMedia(null);
+        setRemoteSyncSignal(null);
+      }
 
       // Call existing peers in the room (using glare-free deterministic tie-breaking)
       if (response.participants && peerRef.current) {
@@ -1974,6 +2031,12 @@ export default function App() {
     setRemoteStreams({});
     setRemoteScreenStream(null);
     setIsScreenSharing(false);
+    setSyncedMedia(null);
+    setRemoteSyncSignal(null);
+    setIsSyncedUrlModalOpen(false);
+    setSyncedUrlInput('');
+    setSyncedUrlError('');
+    setIsSubmittingSyncedUrl(false);
     setScreenAudioAlert(false);
     setMessages([]);
     setReactions([]);
@@ -2079,6 +2142,8 @@ export default function App() {
 
       setScreenStream(displayStream);
       setIsScreenSharing(true);
+      setSyncedMedia(null);
+      setRemoteSyncSignal(null);
 
       if (screenVideoRef.current) {
         // Strip audio tracks completely from host local preview video to prevent double audio / comb filtering
@@ -2104,6 +2169,75 @@ export default function App() {
       console.warn('Screen share cancelled or failed:', err);
     }
   };
+
+  // Host launches a synced YouTube or direct MP4/WebM video session for everyone
+  const handleSubmitSyncedUrl = (e) => {
+    e.preventDefault();
+    if (!roomState.isHost || !socketRef.current) return;
+
+    const trimmed = syncedUrlInput.trim();
+    if (!trimmed) {
+      setSyncedUrlError('Please paste a YouTube or direct MP4/WebM link.');
+      return;
+    }
+
+    setSyncedUrlError('');
+    setIsSubmittingSyncedUrl(true);
+
+    socketRef.current.emit('set-synced-media', { url: trimmed }, (res) => {
+      setIsSubmittingSyncedUrl(false);
+      if (!res?.success) {
+        setSyncedUrlError(res?.error || 'Could not load video URL.');
+        return;
+      }
+
+      // Cleanly stop any local screen capture stream if switching to synced video
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach(t => {
+          t.onended = null;
+          t.stop();
+        });
+        setScreenStream(null);
+        setIsScreenSharing(false);
+        setScreenAudioAlert(false);
+        if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
+        Object.keys(peerConnectionsRef.current).forEach(key => {
+          if (key.startsWith('screen-')) cleanupPeerCall(key);
+        });
+      }
+
+      setSyncedMedia(res.syncedMedia);
+      setRemoteSyncSignal({ ...res.syncedMedia, nonce: Date.now() + Math.random() });
+      setIsSyncedUrlModalOpen(false);
+      setSyncedUrlInput('');
+    });
+  };
+
+  const handleEmitSyncMediaAction = useCallback((payload) => {
+    socketRef.current?.emit('sync-media-action', payload);
+  }, []);
+
+  const handleStopSyncedMedia = useCallback(() => {
+    socketRef.current?.emit('stop-synced-media');
+    setSyncedMedia(null);
+    setRemoteSyncSignal(null);
+  }, []);
+
+  const handleRequestSyncedResync = useCallback(() => {
+    return new Promise((resolve) => {
+      if (!socketRef.current) {
+        resolve();
+        return;
+      }
+      socketRef.current.emit('request-synced-media-state', (res) => {
+        if (res?.success && res.syncedMedia?.active) {
+          setSyncedMedia(res.syncedMedia);
+          setRemoteSyncSignal({ ...res.syncedMedia, nonce: Date.now() + Math.random() });
+        }
+        resolve();
+      });
+    });
+  }, []);
 
   // ---------------------------------------------------------------------------
   // 7. MEDIA CONTROLS (MIC, CAMERA, SPEAKER, PINNING)
@@ -3457,8 +3591,22 @@ export default function App() {
               </div>
             )}
 
-            {/* Waiting / Cinema Placeholder when no screen is active */}
-            {!isScreenSharing && (
+            {/* Synced YouTube / Direct Video Player when active and not screen sharing */}
+            {!isScreenSharing && syncedMedia?.active && (
+              <SyncedMediaPlayer
+                syncedMedia={syncedMedia}
+                isHost={roomState.isHost}
+                volume={effectiveMovieVolume}
+                isMuted={isSpeakerMuted}
+                onEmitSync={handleEmitSyncMediaAction}
+                onStopMedia={handleStopSyncedMedia}
+                onRequestResync={handleRequestSyncedResync}
+                remoteSyncSignal={remoteSyncSignal}
+              />
+            )}
+
+            {/* Waiting / Cinema Placeholder when neither screen share nor synced video is active */}
+            {!isScreenSharing && !syncedMedia?.active && (
               <div className="flex flex-col items-center justify-center p-8 text-center max-w-md">
                 <div className="w-20 h-20 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center justify-center mb-5 shadow-2xl">
                   <MonitorPlay className="w-10 h-10 text-brand-500 animate-pulse-subtle" />
@@ -3466,18 +3614,30 @@ export default function App() {
                 <h3 className="text-xl font-bold text-white mb-2">Cinema Screen is Idle</h3>
                 <p className="text-slate-400 text-xs leading-relaxed mb-6">
                   {roomState.isHost
-                    ? "You are the Room Host! Click 'Share Screen' below to stream your movie, anime, or video with audio."
-                    : "Waiting for the Room Host to start screen sharing. In the meantime, chat and hang out in the webcam mesh!"}
+                    ? "You are the Room Host! Share your screen or load a synced YouTube / direct video URL with zero upload lag."
+                    : "Waiting for the Room Host to start screen sharing or synced video playback. In the meantime, chat and hang out in the webcam mesh!"}
                 </p>
 
                 {roomState.isHost ? (
-                  <button
-                    onClick={handleToggleScreenShare}
-                    className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-medium text-sm transition shadow-lg shadow-brand-500/25 flex items-center gap-2 cursor-pointer"
-                  >
-                    <MonitorPlay className="w-4 h-4" />
-                    <span>Start Screen Share</span>
-                  </button>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      onClick={handleToggleScreenShare}
+                      className="px-5 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-500 text-white font-medium text-sm transition shadow-lg shadow-brand-500/25 flex items-center gap-2 cursor-pointer"
+                    >
+                      <MonitorPlay className="w-4 h-4" />
+                      <span>Start Screen Share</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setSyncedUrlError('');
+                        setIsSyncedUrlModalOpen(true);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-medium text-sm border border-slate-700 transition shadow-lg flex items-center gap-2 cursor-pointer"
+                    >
+                      <Globe className="w-4 h-4 text-rose-400" />
+                      <span>Watch URL</span>
+                    </button>
+                  </div>
                 ) : (
                   <div className="px-3.5 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-xs text-slate-400 flex items-center gap-2">
                     <Radio className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
@@ -3624,6 +3784,27 @@ export default function App() {
                     )}
                   </button>
 
+                  {/* Host Synced YouTube / Direct Video Trigger */}
+                  <button
+                    onClick={() => {
+                      if (syncedMedia?.active) {
+                        handleStopSyncedMedia();
+                      } else {
+                        setSyncedUrlError('');
+                        setIsSyncedUrlModalOpen(true);
+                      }
+                    }}
+                    title={syncedMedia?.active ? 'Stop Synced Video Mode' : 'Watch YouTube or Direct Video Link Together'}
+                    className={`px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition cursor-pointer ${
+                      syncedMedia?.active
+                        ? 'bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border-rose-500/40'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                    }`}
+                  >
+                    <Globe className={`w-3.5 h-3.5 ${syncedMedia?.active ? 'text-rose-400' : 'text-rose-400'}`} />
+                    <span className="hidden sm:inline">{syncedMedia?.active ? 'Stop Video' : 'Watch URL'}</span>
+                  </button>
+
                   {/* Host Stream Quality Preset Selector */}
                   <div className="relative">
                     <button
@@ -3681,7 +3862,7 @@ export default function App() {
             {/* Media Audio/Video Toggles with Device Switcher Dropdowns */}
             <div className="flex items-center gap-1.5 relative">
               {/* Audience Independent Movie Volume Slider & Auto-Duck Toggle */}
-              {!roomState.isHost && isScreenSharing && (
+              {!roomState.isHost && (isScreenSharing || syncedMedia?.active) && (
                 <div className="flex items-center gap-1.5 bg-slate-800/80 px-2.5 py-1.5 rounded-lg border border-slate-700/60 mr-1 shadow-sm">
                   <Volume2 className={`w-3.5 h-3.5 flex-shrink-0 transition ${isMovieDucked ? 'text-amber-400' : 'text-brand-400'}`} />
                   <span className="text-[10px] text-slate-300 font-medium hidden sm:inline">Movie:</span>
@@ -4783,6 +4964,89 @@ export default function App() {
           </aside>
         )}
       </div>
+      {/* Host Synced Video URL Modal */}
+      {isSyncedUrlModalOpen && roomState.isHost && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in"
+          onClick={() => setIsSyncedUrlModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700/80 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
+                  <Globe className="w-4 h-4 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">Watch Video Together (Synced URL)</h3>
+                  <p className="text-[11px] text-slate-400">Zero upload lag • Friends load directly</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsSyncedUrlModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitSyncedUrl} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                  YouTube Link or Direct MP4 / WebM URL
+                </label>
+                <input
+                  type="url"
+                  autoFocus
+                  value={syncedUrlInput}
+                  onChange={(e) => {
+                    setSyncedUrlInput(e.target.value);
+                    if (syncedUrlError) setSyncedUrlError('');
+                  }}
+                  placeholder="https://www.youtube.com/watch?v=... or https://.../video.mp4"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-700 focus:border-brand-500 focus:outline-none text-sm text-white placeholder-slate-500"
+                />
+                {syncedUrlError && (
+                  <p className="mt-2 text-xs text-rose-400 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" />
+                    <span>{syncedUrlError}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-3 text-[11px] text-slate-400 leading-relaxed">
+                <p>
+                  • Supports YouTube (<code className="text-slate-300">watch?v=</code>, <code className="text-slate-300">youtu.be/</code>, <code className="text-slate-300">shorts/</code>, <code className="text-slate-300">live/</code>) and direct <code className="text-slate-300">.mp4</code> / <code className="text-slate-300">.webm</code> video URLs.
+                </p>
+                <p className="mt-1">
+                  • Only you control play, pause, and seek. Everyone else stays locked to your timeline!
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsSyncedUrlModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-300 transition cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmittingSyncedUrl}
+                  className="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-500 disabled:opacity-50 text-xs font-semibold text-white transition shadow-lg shadow-brand-500/20 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>{isSubmittingSyncedUrl ? 'Loading...' : 'Load for Everyone'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Dedicated audio receivers for all remote webcam/mic streams so speech is never cut off */}
       <div className="hidden" aria-hidden="true">
         {Object.entries(remoteStreams).map(([peerId, stream]) => {
