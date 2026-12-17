@@ -1413,6 +1413,30 @@ io.on('connection', (socket) => {
     io.to(currentRoomId).emit('chat-message', message);
   });
 
+  // Live floating emoji reactions over the watch party player
+  socket.on('send-reaction', ({ emoji }) => {
+    const currentRoomId = socket.data.currentRoomId;
+    if (!currentRoomId || !emoji || typeof emoji !== 'string') return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
+
+    const now = Date.now();
+    if (socket._lastReactionTime && now - socket._lastReactionTime < 150) {
+      return;
+    }
+    socket._lastReactionTime = now;
+
+    const sanitizedEmoji = emoji.trim().slice(0, 8);
+    if (!sanitizedEmoji) return;
+
+    io.to(currentRoomId).emit('reaction-received', {
+      id: 'rxn_' + now + '_' + Math.random().toString(36).substring(2, 6),
+      emoji: sanitizedEmoji,
+      userId: socket.user.id,
+      username: socket.user.username
+    });
+  });
+
   socket.on('disconnect', (reason) => {
     const currentRoomId = socket.data.currentRoomId;
     console.log(`[Socket] User disconnected: ${socket.user?.username} (${socket.id}), reason: ${reason}`);

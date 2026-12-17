@@ -15,6 +15,7 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import io from 'socket.io-client';
 import Peer from 'peerjs';
 import { VirtualBackgroundProcessor, VIRTUAL_BG_PRESETS } from './virtualBackground';
+import ReactionOverlay, { REACTION_EMOJIS } from './components/ReactionOverlay';
 import {
   MonitorPlay,
   MonitorOff,
@@ -213,6 +214,8 @@ export default function App() {
   // ---------------------------------------------------------------------------
   const [messages, setMessages] = useState([]);
   const [chatInput, setChatInput] = useState('');
+  const [reactions, setReactions] = useState([]);
+  const [isReactionPickerOpen, setIsReactionPickerOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(true);
   const [pinnedUser, setPinnedUser] = useState(null); // { userId, username, peerId, isLocal }
@@ -1464,6 +1467,15 @@ export default function App() {
       setMessages(prev => [...prev, msg]);
     });
 
+    socket.off('reaction-received');
+    socket.on('reaction-received', (rxn) => {
+      const offsetX = 16 + Math.floor(Math.random() * 110);
+      setReactions(prev => [...prev.slice(-18), { ...rxn, offsetX }]);
+      setTimeout(() => {
+        setReactions(prev => prev.filter(item => item.id !== rxn.id));
+      }, 2500);
+    });
+
     socket.off('join-request-received');
     socket.on('join-request-received', (req) => {
       console.log('[Socket] Join request received from:', req.username);
@@ -1904,6 +1916,8 @@ export default function App() {
     setIsScreenSharing(false);
     setScreenAudioAlert(false);
     setMessages([]);
+    setReactions([]);
+    setIsReactionPickerOpen(false);
     setIsLobbyLoading(false);
     setPinnedUser(null);
     setMainStageView('auto');
@@ -2384,6 +2398,11 @@ export default function App() {
 
     socketRef.current.emit('send-chat-message', { text: chatInput.trim().slice(0, 500) });
     setChatInput('');
+  };
+
+  const handleSendReaction = (emoji) => {
+    if (!socketRef.current || !roomStateRef.current.roomId) return;
+    socketRef.current.emit('send-reaction', { emoji });
   };
 
   const copyRoomCode = () => {
@@ -3338,6 +3357,9 @@ export default function App() {
               </div>
             )}
 
+            {/* Floating Live Emoji Reactions Overlay */}
+            <ReactionOverlay reactions={reactions} />
+
             {/* Top Overlay Badge inside Video Container */}
             {isScreenSharing && (
               <div className={`absolute top-4 left-4 flex items-center gap-2 z-10 pointer-events-none transition-all duration-500 ${
@@ -3954,8 +3976,38 @@ export default function App() {
               )}
             </div>
 
-            {/* Sidebar toggle */}
-            <div>
+            {/* Quick Live Emoji Reactions & Sidebar toggle */}
+            <div className="flex items-center gap-1.5 relative">
+              {/* Quick Floating Reaction Trigger & Popover */}
+              <div className="relative">
+                <button
+                  onClick={() => setIsReactionPickerOpen(prev => !prev)}
+                  title="Send Live Reaction"
+                  className={`p-2 rounded-lg text-xs border transition cursor-pointer ${
+                    isReactionPickerOpen
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white hover:bg-slate-700'
+                  }`}
+                >
+                  <Smile className="w-4 h-4" />
+                </button>
+
+                {isReactionPickerOpen && (
+                  <div className="absolute bottom-12 right-0 z-50 flex items-center gap-1 p-1.5 rounded-full bg-slate-900/95 border border-slate-700 shadow-2xl backdrop-blur-md animate-fade-in">
+                    {REACTION_EMOJIS.map((emoji) => (
+                      <button
+                        key={emoji}
+                        onClick={() => handleSendReaction(emoji)}
+                        className="w-8 h-8 rounded-full hover:bg-slate-800 active:scale-125 transition flex items-center justify-center text-base cursor-pointer"
+                        title={`React with ${emoji}`}
+                      >
+                        {emoji}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <button
                 onClick={() => setIsChatOpen(!isChatOpen)}
                 className={`p-2 rounded-lg text-xs border transition cursor-pointer ${
