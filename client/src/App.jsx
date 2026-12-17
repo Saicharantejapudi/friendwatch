@@ -58,7 +58,8 @@ import {
   ZoomOut,
   RotateCcw,
   Sliders,
-  Link2
+  Link2,
+  Volume1
 } from 'lucide-react';
 
 // Stream quality & resolution presets for host screen share
@@ -185,6 +186,8 @@ export default function App() {
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
   const [screenVolume, setScreenVolume] = useState(1);
+  const [isAutoDuckEnabled, setIsAutoDuckEnabled] = useState(false);
+  const [isMovieDucked, setIsMovieDucked] = useState(false);
   const [screenAudioAlert, setScreenAudioAlert] = useState(false);
   const [activeSpeakers, setActiveSpeakers] = useState(new Set());
   const [remoteStreams, setRemoteStreams] = useState({}); // { [peerId]: MediaStream }
@@ -256,6 +259,7 @@ export default function App() {
   const rawVideoTrackRef = useRef(null);
   const bgProcessorRef = useRef(null);
   const virtualBgModeRef = useRef(virtualBgMode);
+  const duckReleaseTimerRef = useRef(null);
 
   useEffect(() => {
     virtualBgModeRef.current = virtualBgMode;
@@ -1886,6 +1890,12 @@ export default function App() {
     });
     peerConnectionsRef.current = {};
 
+    if (duckReleaseTimerRef.current) {
+      clearTimeout(duckReleaseTimerRef.current);
+      duckReleaseTimerRef.current = null;
+    }
+    setIsMovieDucked(false);
+
     setRoomState({ roomId: null, roomName: '', isHost: false, maxParticipants: 6, isLocked: false, participants: [] });
     setWaitingApproval(null);
     setHostJoinRequests([]);
@@ -2251,13 +2261,73 @@ export default function App() {
     });
   };
 
-  // Sync screen audio volume and mute status for audience
+  // Auto-duck movie volume smoothly when remote non-muted friends are speaking
   useEffect(() => {
-    if (remoteScreenAudioRef.current && !roomState.isHost) {
-      remoteScreenAudioRef.current.volume = screenVolume;
-      remoteScreenAudioRef.current.muted = isSpeakerMuted;
+    if (!isAutoDuckEnabled || !roomState.roomId) {
+      if (duckReleaseTimerRef.current) {
+        clearTimeout(duckReleaseTimerRef.current);
+        duckReleaseTimerRef.current = null;
+      }
+      setIsMovieDucked(false);
+      return;
     }
-  }, [screenVolume, isSpeakerMuted, roomState.isHost]);
+
+    const someoneSpeaking = Array.from(activeSpeakers).some(speakerPeerId => {
+      if (speakerPeerId === 'local') return false;
+      const participant = roomState.participants.find(p => p.peerId === speakerPeerId);
+      if (participant && participantAudioSettings[participant.userId]?.locallyMuted) {
+        return false;
+      }
+      return true;
+    });
+
+    if (someoneSpeaking) {
+      if (duckReleaseTimerRef.current) {
+        clearTimeout(duckReleaseTimerRef.current);
+        duckReleaseTimerRef.current = null;
+      }
+      setIsMovieDucked(true);
+    } else if (isMovieDucked && !duckReleaseTimerRef.current) {
+      duckReleaseTimerRef.current = setTimeout(() => {
+        duckReleaseTimerRef.current = null;
+        setIsMovieDucked(false);
+      }, 750);
+    }
+  }, [activeSpeakers, isAutoDuckEnabled, isMovieDucked, participantAudioSettings, roomState.participants, roomState.roomId]);
+
+  const effectiveMovieVolume = useMemo(
+    () => (isMovieDucked ? +(screenVolume * 0.32).toFixed(3) : screenVolume),
+    [isMovieDucked, screenVolume]
+  );
+
+  useEffect(() => {
+    screenVolumeRef.current = effectiveMovieVolume;
+  }, [effectiveMovieVolume]);
+
+  // Smoothly ramp screen audio volume and sync mute status for audience
+  useEffect(() => {
+    const audioEl = remoteScreenAudioRef.current;
+    if (!audioEl || roomState.isHost) return;
+    audioEl.muted = isSpeakerMuted;
+
+    const startVol = audioEl.volume;
+    const targetVol = effectiveMovieVolume;
+    if (Math.abs(startVol - targetVol) < 0.02) {
+      audioEl.volume = targetVol;
+      return;
+    }
+
+    let step = 0;
+    const steps = 8;
+    const rampTimer = setInterval(() => {
+      step += 1;
+      const progress = step / steps;
+      audioEl.volume = Math.max(0, Math.min(1, startVol + (targetVol - startVol) * progress));
+      if (step >= steps) clearInterval(rampTimer);
+    }, 25);
+
+    return () => clearInterval(rampTimer);
+  }, [effectiveMovieVolume, isSpeakerMuted, roomState.isHost]);
 
   // Sync remote screen stream to video & dedicated audio elements for audience
   useEffect(() => {
@@ -3458,10 +3528,10 @@ export default function App() {
 
             {/* Media Audio/Video Toggles with Device Switcher Dropdowns */}
             <div className="flex items-center gap-1.5 relative">
-              {/* Audience Independent Movie Volume Slider */}
+              {/* Audience Independent Movie Volume Slider & Auto-Duck Toggle */}
               {!roomState.isHost && isScreenSharing && (
                 <div className="flex items-center gap-1.5 bg-slate-800/80 px-2.5 py-1.5 rounded-lg border border-slate-700/60 mr-1 shadow-sm">
-                  <Volume2 className="w-3.5 h-3.5 text-brand-400 flex-shrink-0" />
+                  <Volume2 className={`w-3.5 h-3.5 flex-shrink-0 transition ${isMovieDucked ? 'text-amber-400' : 'text-brand-400'}`} />
                   <span className="text-[10px] text-slate-300 font-medium hidden sm:inline">Movie:</span>
                   <input
                     type="range"
@@ -3471,8 +3541,22 @@ export default function App() {
                     value={screenVolume}
                     onChange={(e) => setScreenVolume(parseFloat(e.target.value))}
                     className="w-14 sm:w-20 h-1 accent-brand-500 bg-slate-700 rounded cursor-pointer"
-                    title={`Movie Volume: ${Math.round(screenVolume * 100)}%`}
+                    title={`Movie Volume: ${Math.round(screenVolume * 100)}%${isMovieDucked ? ' (Ducked while friends speak)' : ''}`}
                   />
+                  <button
+                    onClick={() => setIsAutoDuckEnabled(prev => !prev)}
+                    title={isAutoDuckEnabled ? 'Auto-Duck ON: Movie lowers when friends talk' : 'Auto-Duck OFF: Click to lower movie volume when friends speak'}
+                    className={`ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold border transition cursor-pointer flex items-center gap-1 ${
+                      isAutoDuckEnabled
+                        ? isMovieDucked
+                          ? 'bg-amber-500/25 text-amber-200 border-amber-400/50 animate-pulse'
+                          : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-slate-900/70 text-slate-400 hover:text-white border-slate-700'
+                    }`}
+                  >
+                    <Volume1 className="w-3 h-3" />
+                    <span className="hidden lg:inline">Duck</span>
+                  </button>
                 </div>
               )}
 
