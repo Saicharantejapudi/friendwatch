@@ -60,8 +60,16 @@ import {
   RotateCcw,
   Sliders,
   Link2,
-  Volume1
+  Volume1,
+  Keyboard
 } from 'lucide-react';
+
+const PTT_KEY_OPTIONS = [
+  { code: 'Space', label: 'Spacebar' },
+  { code: 'KeyV', label: 'V Key' },
+  { code: 'KeyB', label: 'B Key' },
+  { code: 'AltLeft', label: 'Left Alt' }
+];
 
 // Stream quality & resolution presets for host screen share
 const STREAM_QUALITY_PRESETS = {
@@ -184,6 +192,9 @@ export default function App() {
   const [remoteScreenStream, setRemoteScreenStream] = useState(null);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
+  const [isPushToTalk, setIsPushToTalk] = useState(false);
+  const [pttKey, setPttKey] = useState('Space');
+  const [isPttTalking, setIsPttTalking] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
   const [isSpeakerMuted, setIsSpeakerMuted] = useState(false);
   const [screenVolume, setScreenVolume] = useState(1);
@@ -1975,6 +1986,8 @@ export default function App() {
     setHostNoticeToast(null);
     setParticipantAudioSettings({});
     setOpenParticipantMenuId(null);
+    setIsPushToTalk(false);
+    setIsPttTalking(false);
     setVirtualBgMode('off');
     setIsBgLoading(false);
     setBgError('');
@@ -2095,12 +2108,12 @@ export default function App() {
   // ---------------------------------------------------------------------------
   // 7. MEDIA CONTROLS (MIC, CAMERA, SPEAKER, PINNING)
   // ---------------------------------------------------------------------------
-  const toggleMicrophone = async () => {
+  // Helper to explicitly set mic enabled state (used by both toggleMicrophone and Push-to-Talk)
+  const setMicEnabled = useCallback(async (shouldEnable) => {
     let stream = localStreamRef.current;
     const existingAudioTrack = stream?.getAudioTracks()[0];
 
-    // Acquire real microphone if stream missing, fallback silent audio active, or mic ended
-    if (!stream || !existingAudioTrack || existingAudioTrack.readyState === 'ended' || isUsingFallbackAudioRef.current) {
+    if (shouldEnable && (!stream || !existingAudioTrack || existingAudioTrack.readyState === 'ended' || isUsingFallbackAudioRef.current)) {
       try {
         const audioStream = await navigator.mediaDevices.getUserMedia({
           audio: selectedAudioInput
@@ -2121,7 +2134,6 @@ export default function App() {
           setLocalStream(stream);
         }
 
-        // Replace audio track in active webcam/mic peer connections ONLY (NEVER touch screen share)
         Object.entries(peerConnectionsRef.current).forEach(([key, call]) => {
           if (key.startsWith('screen-') || call.metadata?.type === 'screen-share') return;
           try {
@@ -2146,11 +2158,71 @@ export default function App() {
       }
     }
 
-    const nextMuted = !isMicMuted;
-    existingAudioTrack.enabled = !nextMuted;
-    setIsMicMuted(nextMuted);
-    socketRef.current?.emit('media-status-change', { isMuted: nextMuted });
+    if (existingAudioTrack) {
+      existingAudioTrack.enabled = !!shouldEnable;
+      setIsMicMuted(!shouldEnable);
+      socketRef.current?.emit('media-status-change', { isMuted: !shouldEnable });
+    }
+  }, [selectedAudioInput]);
+
+  const toggleMicrophone = async () => {
+    if (isPushToTalk) {
+      // Pressing mic button while PTT is active disables PTT and unmutes normally
+      setIsPushToTalk(false);
+      setIsPttTalking(false);
+      await setMicEnabled(true);
+      return;
+    }
+    await setMicEnabled(isMicMuted);
   };
+
+  const togglePushToTalk = async () => {
+    const nextPtt = !isPushToTalk;
+    setIsPushToTalk(nextPtt);
+    setIsPttTalking(false);
+    // Start muted in PTT mode so mic only transmits while key is held
+    if (nextPtt) {
+      await setMicEnabled(false);
+    }
+  };
+
+  // Push-to-Talk keyboard hold listener
+  useEffect(() => {
+    if (!isPushToTalk || !roomState.roomId) return;
+
+    const isEditableFocused = () => {
+      const el = document.activeElement;
+      const tag = el?.tagName?.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' || el?.isContentEditable;
+    };
+
+    const handleKeyDown = (e) => {
+      if (e.repeat || e.code !== pttKey || isEditableFocused()) return;
+      if (pttKey === 'Space') e.preventDefault();
+      setIsPttTalking(true);
+      setMicEnabled(true);
+    };
+
+    const handleKeyUp = (e) => {
+      if (e.code !== pttKey) return;
+      setIsPttTalking(false);
+      setMicEnabled(false);
+    };
+
+    const handleBlur = () => {
+      setIsPttTalking(false);
+      setMicEnabled(false);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+    };
+  }, [isPushToTalk, pttKey, roomState.roomId, setMicEnabled]);
 
   // Replace outbound video track across local preview and active webcam peer connections
   const replaceOutboundVideoTrack = useCallback((newTrack) => {
@@ -3643,19 +3715,33 @@ export default function App() {
               {/* 1. Microphone Split Button & Dropdown */}
               <div className="relative flex items-center rounded-lg bg-slate-800 border border-slate-700/80 shadow-sm">
                 <button
-                  onClick={toggleMicrophone}
-                  title={isMicMuted ? 'Unmute Microphone' : 'Mute Microphone'}
-                  className={`p-2 sm:p-2.5 rounded-l-lg text-xs font-medium transition cursor-pointer ${
-                    isMicMuted
-                      ? 'bg-rose-500/20 text-rose-400 hover:bg-rose-500/30'
-                      : 'text-emerald-400 hover:bg-slate-700/60'
+                  onClick={isPushToTalk ? undefined : toggleMicrophone}
+                  onMouseDown={isPushToTalk ? () => { setIsPttTalking(true); setMicEnabled(true); } : undefined}
+                  onMouseUp={isPushToTalk ? () => { setIsPttTalking(false); setMicEnabled(false); } : undefined}
+                  onMouseLeave={isPushToTalk && isPttTalking ? () => { setIsPttTalking(false); setMicEnabled(false); } : undefined}
+                  onTouchStart={isPushToTalk ? () => { setIsPttTalking(true); setMicEnabled(true); } : undefined}
+                  onTouchEnd={isPushToTalk ? () => { setIsPttTalking(false); setMicEnabled(false); } : undefined}
+                  title={
+                    isPushToTalk
+                      ? `Push-to-Talk: Hold ${PTT_KEY_OPTIONS.find(k => k.code === pttKey)?.label || pttKey} or hold this button`
+                      : (isMicMuted ? 'Unmute Microphone' : 'Mute Microphone')
+                  }
+                  className={`p-2 sm:p-2.5 rounded-l-lg text-xs font-medium transition cursor-pointer flex items-center gap-1 select-none ${
+                    isPushToTalk
+                      ? isPttTalking
+                        ? 'bg-emerald-500/25 text-emerald-300'
+                        : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                      : isMicMuted
+                        ? 'bg-rose-500/20 text-rose-400 hover:bg-rose-500/30'
+                        : 'text-emerald-400 hover:bg-slate-700/60'
                   }`}
                 >
                   {isMicMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                  {isPushToTalk && <span className="text-[10px] font-bold hidden sm:inline">PTT</span>}
                 </button>
                 <button
                   onClick={() => setDeviceDropdownOpen(deviceDropdownOpen === 'mic' ? null : 'mic')}
-                  title="Select Microphone Input"
+                  title="Microphone & Push-to-Talk Settings"
                   className="px-1 py-2 sm:py-2.5 rounded-r-lg hover:bg-slate-700 text-slate-400 hover:text-white transition border-l border-slate-700/60 cursor-pointer"
                 >
                   <ChevronDown className="w-3 h-3" />
@@ -3780,6 +3866,41 @@ export default function App() {
                           {selectedAudioInput === dev.deviceId && <Check className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />}
                         </button>
                       ))
+                    )}
+                  </div>
+
+                  {/* Push-to-Talk Mode Toggle & Key Selector */}
+                  <div className="mt-2.5 pt-2.5 border-t border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200 flex items-center gap-1.5 text-[11px]">
+                        <Keyboard className="w-3.5 h-3.5 text-amber-400" />
+                        Push-to-Talk
+                      </span>
+                      <button
+                        type="button"
+                        onClick={togglePushToTalk}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition cursor-pointer ${
+                          isPushToTalk
+                            ? 'bg-amber-500/25 text-amber-300 border-amber-400/50'
+                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                        }`}
+                      >
+                        {isPushToTalk ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                    {isPushToTalk && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400">Hold key:</span>
+                        <select
+                          value={pttKey}
+                          onChange={(e) => setPttKey(e.target.value)}
+                          className="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-white text-[11px] outline-none"
+                        >
+                          {PTT_KEY_OPTIONS.map(k => (
+                            <option key={k.code} value={k.code}>{k.label}</option>
+                          ))}
+                        </select>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -4532,7 +4653,9 @@ export default function App() {
                       {currentUser.username}
                     </span>
                     <span className="text-[9px] text-slate-400 leading-tight">
-                      {isMicMuted ? 'Muted' : 'Voice Connected'}
+                      {isPushToTalk
+                        ? (isPttTalking ? 'PTT Talking' : `Hold ${PTT_KEY_OPTIONS.find(k => k.code === pttKey)?.label || pttKey}`)
+                        : (isMicMuted ? 'Muted' : 'Voice Connected')}
                     </span>
                   </div>
                 </div>
