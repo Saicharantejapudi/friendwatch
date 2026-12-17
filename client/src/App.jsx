@@ -57,7 +57,8 @@ import {
   ZoomIn,
   ZoomOut,
   RotateCcw,
-  Sliders
+  Sliders,
+  Link2
 } from 'lucide-react';
 
 // Stream quality & resolution presets for host screen share
@@ -155,7 +156,14 @@ export default function App() {
     isLocked: false,
     participants: []
   });
-  const [joinRoomCode, setJoinRoomCode] = useState('');
+  const [joinRoomCode, setJoinRoomCode] = useState(() => {
+    const param = new URLSearchParams(window.location.search).get('room');
+    return param ? param.trim().toUpperCase() : '';
+  });
+  const [inviteRoomCode, setInviteRoomCode] = useState(() => {
+    const param = new URLSearchParams(window.location.search).get('room');
+    return param ? param.trim().toUpperCase() : '';
+  });
   const [createRoomName, setCreateRoomName] = useState('');
   const [createMaxParticipants, setCreateMaxParticipants] = useState(6);
   const [waitingApproval, setWaitingApproval] = useState(null); // { roomId, roomName, hostUsername, maxParticipants }
@@ -163,6 +171,8 @@ export default function App() {
   const [lobbyError, setLobbyError] = useState('');
   const [isLobbyLoading, setIsLobbyLoading] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [isMobileView, setIsMobileView] = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
 
   // ---------------------------------------------------------------------------
   // MEDIA & WEBRTC / PEERJS STATE
@@ -2283,6 +2293,39 @@ export default function App() {
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
+  const copyInviteLink = () => {
+    if (!roomState.roomId) return;
+    const url = `${window.location.origin}/?room=${encodeURIComponent(roomState.roomId)}`;
+    navigator.clipboard.writeText(url);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
+
+  const clearInviteParam = useCallback(() => {
+    setInviteRoomCode('');
+    if (window.location.search.includes('room=')) {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, []);
+
+  // Track mobile/tablet viewport width for stacked responsive layout
+  useEffect(() => {
+    const onResize = () => setIsMobileView(window.innerWidth < 768);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Auto-join invited room from ?room=FW-XXXXXX once user authenticates
+  const inviteAutoJoinedRef = useRef(false);
+  useEffect(() => {
+    if (!currentUser || !authToken || !inviteRoomCode || inviteAutoJoinedRef.current) return;
+    if (roomState.roomId || waitingApproval || isLobbyLoading) return;
+    inviteAutoJoinedRef.current = true;
+    const targetCode = inviteRoomCode;
+    clearInviteParam();
+    setupRoomConnection(targetCode, false);
+  }, [currentUser, authToken, inviteRoomCode, roomState.roomId, waitingApproval, isLobbyLoading, clearInviteParam, setupRoomConnection]);
+
   const cycleVideoFitMode = () => {
     setVideoFitMode(prev => {
       let nextMode = 'contain';
@@ -2509,6 +2552,24 @@ export default function App() {
               Account Login
             </button>
           </div>
+
+          {inviteRoomCode && (
+            <div className="mb-4 p-3 rounded-xl bg-brand-500/15 border border-brand-500/40 text-brand-200 text-xs flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Link2 className="w-4 h-4 text-brand-400 flex-shrink-0" />
+                <span className="truncate">
+                  Invited to room <strong className="font-mono text-white">{inviteRoomCode}</strong> — enter your name to join!
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={clearInviteParam}
+                className="text-[10px] text-slate-400 hover:text-white px-1.5 py-0.5 rounded bg-slate-800/80 cursor-pointer flex-shrink-0"
+              >
+                Clear
+              </button>
+            </div>
+          )}
 
           {authError && (
             <div className="mb-4 p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-400 text-sm flex items-center gap-2">
@@ -2886,18 +2947,26 @@ export default function App() {
 
           <div className="h-4 w-px bg-slate-800 hidden sm:block" />
 
-          {/* Room Name & Code badge */}
-          <div className="flex items-center gap-2">
+          {/* Room Name, Code & Shareable Invite Link */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <span className="text-xs font-semibold text-slate-300 hidden md:inline">
               {roomState.roomName}
             </span>
             <button
               onClick={copyRoomCode}
               title="Click to copy room code"
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-mono text-brand-400 border border-slate-700 transition"
+              className="flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs font-mono text-brand-400 border border-slate-700 transition cursor-pointer"
             >
               <span>{roomState.roomId}</span>
               {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              onClick={copyInviteLink}
+              title="Copy 1-click invite link"
+              className="flex items-center gap-1 px-2 sm:px-2.5 py-1 rounded-md bg-brand-600/20 hover:bg-brand-600/30 text-xs font-medium text-brand-300 border border-brand-500/40 transition cursor-pointer"
+            >
+              {copiedLink ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Link2 className="w-3.5 h-3.5 text-brand-400" />}
+              <span className="hidden sm:inline">{copiedLink ? 'Copied!' : 'Invite'}</span>
             </button>
           </div>
         </div>
@@ -3037,8 +3106,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Body Split-Panel Layout */}
-      <div className="flex-1 flex overflow-hidden relative">
+      {/* Main Body Split-Panel Layout (Stacked on mobile, Side-by-side on desktop) */}
+      <div className="flex-1 flex flex-col md:flex-row overflow-hidden relative">
         {/* =================================================================== */}
         {/* LEFT PANEL: MAIN SCREEN SHARE AREA */}
         {/* =================================================================== */}
@@ -3046,11 +3115,11 @@ export default function App() {
           ref={mainPlayerContainerRef}
           onMouseMove={handleUserActivity}
           style={
-            !isTheaterMode && isChatOpen
+            !isTheaterMode && isChatOpen && !isMobileView
               ? { width: `calc(100% - ${sidebarWidth}px)` }
               : { width: '100%' }
           }
-          className={`flex-1 flex flex-col bg-black relative justify-between p-4 overflow-hidden ${
+          className={`flex-1 flex flex-col bg-black relative justify-between p-2 md:p-4 overflow-hidden min-h-[38vh] ${
             isResizingSidebar ? '' : 'transition-all duration-200'
           }`}
         >
@@ -3273,7 +3342,7 @@ export default function App() {
           </div>
 
           {/* Host & Stream Controls Bar (Bottom of Player) */}
-          <div className={`h-16 mt-3 px-4 rounded-xl bg-slate-900/80 border border-slate-800/80 flex items-center justify-between flex-shrink-0 backdrop-blur-md transition-all duration-500 ${
+          <div className={`min-h-[3.5rem] mt-2 md:mt-3 px-2.5 md:px-4 py-1.5 rounded-xl bg-slate-900/80 border border-slate-800/80 flex flex-wrap items-center justify-between gap-2 flex-shrink-0 backdrop-blur-md transition-all duration-500 ${
             (isTheaterMode || isFullscreen) && !showControls
               ? 'opacity-0 translate-y-4 pointer-events-none'
               : 'opacity-100 translate-y-0'
@@ -3788,8 +3857,8 @@ export default function App() {
           </div>
         </section>
 
-        {/* DRAGGABLE RESIZER HANDLE (Adjusts Screen vs Sidebar width) */}
-        {!isTheaterMode && isChatOpen && (
+        {/* DRAGGABLE RESIZER HANDLE (Desktop only - Adjusts Screen vs Sidebar width) */}
+        {!isTheaterMode && isChatOpen && !isMobileView && (
           <div
             onMouseDown={(e) => {
               e.preventDefault();
@@ -3807,19 +3876,21 @@ export default function App() {
         )}
 
         {/* =================================================================== */}
-        {/* RIGHT PANEL: INTERACTIVE SIDEBAR */}
+        {/* RIGHT / BOTTOM PANEL: INTERACTIVE SIDEBAR */}
         {/* =================================================================== */}
         {isChatOpen && (
           <aside
             style={
-              !isTheaterMode
+              !isTheaterMode && !isMobileView
                 ? { width: `${sidebarWidth}px` }
                 : undefined
             }
             className={`flex flex-col flex-shrink-0 overflow-hidden ${
               isTheaterMode
                 ? 'absolute top-4 bottom-4 right-4 w-[340px] max-w-[90vw] bg-slate-900/95 backdrop-blur-xl border border-slate-700/80 shadow-2xl rounded-2xl z-30 transition-all duration-300'
-                : `bg-slate-900 border-l border-slate-800 z-10 ${isResizingSidebar ? '' : 'transition-all duration-200'}`
+                : isMobileView
+                  ? 'w-full h-[46vh] bg-slate-900 border-t border-slate-800 z-10'
+                  : `bg-slate-900 border-l border-slate-800 z-10 ${isResizingSidebar ? '' : 'transition-all duration-200'}`
             }`}
           >
             {/* ------------------------------------------------------------- */}
@@ -4012,7 +4083,7 @@ export default function App() {
                 </div>
               ) : (
                 /* 2. STANDARD 2x3 GRID CONTAINER (WHEN NO ONE IS PINNED) */
-                <div className="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 gap-1.5 md:gap-2 max-h-36 md:max-h-56 overflow-y-auto pr-1">
                   {/* 1. Local User Feed */}
                   <div
                     className={`relative rounded-lg overflow-hidden bg-slate-800 border transition aspect-video flex items-center justify-center group ${
