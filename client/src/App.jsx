@@ -110,22 +110,21 @@ function enableStereoOpusInSdp(sdp) {
       if (!newParams.includes('stereo=1')) newParams += ';stereo=1';
       if (!newParams.includes('sprop-stereo=1')) newParams += ';sprop-stereo=1';
       if (!newParams.includes('useinbandfec=1')) newParams += ';useinbandfec=1';
-      if (!newParams.includes('maxaveragebitrate=')) newParams += ';maxaveragebitrate=128000';
+      if (!newParams.includes('maxaveragebitrate=')) newParams += ';maxaveragebitrate=160000';
       return `a=fmtp:${payload} ${newParams}`;
     }
     return line;
   });
 }
 
-// Modify SDP to prioritize voice resilience (in-band FEC + DTX) during network lag
+// Modify SDP to enable Opus in-band FEC without DTX (avoids DTX comfort-noise ticking/buzzing)
 function optimizeVoiceOpusInSdp(sdp) {
   if (!sdp) return sdp;
   return sdp.replace(/a=fmtp:(\d+) ([^\r\n]*)/g, (line, payload, params) => {
     if (params.includes('minptime') || params.includes('useinbandfec')) {
       let newParams = params.trim();
       if (!newParams.includes('useinbandfec=1')) newParams += ';useinbandfec=1';
-      if (!newParams.includes('usedtx=1')) newParams += ';usedtx=1';
-      if (!newParams.includes('maxaveragebitrate=')) newParams += ';maxaveragebitrate=64000';
+      if (!newParams.includes('maxaveragebitrate=')) newParams += ';maxaveragebitrate=96000';
       return `a=fmtp:${payload} ${newParams}`;
     }
     return line;
@@ -435,12 +434,9 @@ export default function App() {
       }
       const ctx = audioContextRef.current;
       const dst = ctx.createMediaStreamDestination();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      gain.gain.value = 0;
-      osc.connect(gain);
-      gain.connect(dst);
-      osc.start();
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+      silentGain.connect(dst);
       isUsingFallbackAudioRef.current = true;
       return dst.stream;
     } catch (err) {
@@ -686,9 +682,15 @@ export default function App() {
       const audioTrack = stream.getAudioTracks()[0];
       if (!audioTrack) return;
 
+      // Skip recreating nodes if already analyzing this exact MediaStream and live audio track
+      const existingAnalyzer = audioAnalyzersRef.current[id];
+      if (existingAnalyzer?.stream === stream && existingAnalyzer?.trackId === audioTrack.id) {
+        return;
+      }
+
       // Clean up previous analyzer node for this peer ID to avoid leaking WebAudio nodes
-      if (audioAnalyzersRef.current[id]?.source) {
-        try { audioAnalyzersRef.current[id].source.disconnect(); } catch (_) {}
+      if (existingAnalyzer?.source) {
+        try { existingAnalyzer.source.disconnect(); } catch (_) {}
       }
 
       const source = audioContextRef.current.createMediaStreamSource(stream);
@@ -699,13 +701,13 @@ export default function App() {
 
       const bufferLength = analyser.frequencyBinCount;
       const dataArray = new Uint8Array(bufferLength);
-      audioAnalyzersRef.current[id] = { source, analyser, dataArray };
+      audioAnalyzersRef.current[id] = { stream, trackId: audioTrack.id, source, analyser, dataArray };
     } catch (err) {
       console.warn('Audio analysis setup error:', err);
     }
   };
 
-  // Periodic active speaker check loop
+  // Periodic active speaker check loop (only updates React state when speaker set actually changes)
   useEffect(() => {
     if (!roomState.roomId) return;
 
@@ -723,14 +725,19 @@ export default function App() {
           newActive.add(id);
         }
       });
-      setActiveSpeakers(newActive);
+      setActiveSpeakers(prev => {
+        if (prev.size === newActive.size && [...prev].every(id => newActive.has(id))) {
+          return prev;
+        }
+        return newActive;
+      });
     }, 150);
 
     return () => clearInterval(interval);
   }, [roomState.roomId]);
 
   // ---------------------------------------------------------------------------
-  // WEBRTC OPTIMIZATION: ADAPTIVE BITRATE, LOW JITTER & VOICE PRIORITY
+  // WEBRTC OPTIMIZATION: ADAPTIVE BITRATE & VOICE PRIORITY
   // ---------------------------------------------------------------------------
   const getScreenShareMaxBitrate = useCallback(() => {
     const presetMax = SCREEN_PRESET_BITRATES[streamQualityPresetRef.current] || 2200000;
@@ -742,30 +749,9 @@ export default function App() {
   const optimizePeerConnection = useCallback((pc, isScreenShare = false) => {
     if (!pc) return;
 
-    // 1. Playout jitter protection (keep voice adaptive so jittery Wi-Fi doesn't clip speech)
-    const configureReceivers = () => {
-      try {
-        pc.getReceivers().forEach(receiver => {
-          if (isScreenShare) {
-            if ('playoutDelayHint' in receiver) {
-              receiver.playoutDelayHint = 0.15;
-            }
-            if ('jitterBufferTarget' in receiver) {
-              receiver.jitterBufferTarget = 150;
-            }
-          }
-        });
-      } catch (e) {
-        console.warn('Receiver tuning notice:', e);
-      }
-    };
-
-    configureReceivers();
-    pc.addEventListener('track', () => {
-      setTimeout(configureReceivers, 100);
-    });
-
-    // 2. Encoding Bitrate & Priority Tuning: Keep voice high-priority and prevent upload saturation
+    // Encoding Bitrate & Priority Tuning: Keep voice high-priority and prevent upload saturation
+    // Note: Leave NetEQ receiver jitter buffers adaptive (no manual playoutDelayHint/jitterBufferTarget overrides)
+    // to prevent artificial buffer-resync ticks and audio glitches.
     const configureSenders = () => {
       try {
         pc.getSenders().forEach(sender => {
@@ -789,11 +775,11 @@ export default function App() {
             }
           } else if (kind === 'audio') {
             if (isScreenShare) {
-              params.encodings[0].maxBitrate = 128000; // 128 kbps stereo movie/system audio
+              params.encodings[0].maxBitrate = 160000; // 160 kbps stereo movie/system audio
               params.encodings[0].priority = 'high';
               params.encodings[0].networkPriority = 'high';
             } else {
-              params.encodings[0].maxBitrate = 64000; // 64 kbps high-priority voice
+              params.encodings[0].maxBitrate = 96000; // 96 kbps high-priority voice
               params.encodings[0].priority = 'high';
               params.encodings[0].networkPriority = 'high';
             }
@@ -2147,12 +2133,12 @@ export default function App() {
           if (remoteScreenAudioRef.current.srcObject !== remoteScreenStream) {
             remoteScreenAudioRef.current.srcObject = remoteScreenStream;
           }
-          remoteScreenAudioRef.current.volume = screenVolume;
-          remoteScreenAudioRef.current.muted = isSpeakerMuted;
-          if (selectedAudioOutput && 'setSinkId' in remoteScreenAudioRef.current) {
+          remoteScreenAudioRef.current.volume = screenVolumeRef.current;
+          remoteScreenAudioRef.current.muted = isSpeakerMutedRef.current;
+          if (selectedAudioOutput && selectedAudioOutput !== 'default' && 'setSinkId' in remoteScreenAudioRef.current) {
             remoteScreenAudioRef.current.setSinkId(selectedAudioOutput).catch(() => {});
           }
-          if (remoteScreenStream.getAudioTracks().length > 0) {
+          if (remoteScreenStream.getAudioTracks().length > 0 && remoteScreenAudioRef.current.paused) {
             remoteScreenAudioRef.current.play().catch(e => {
               if (e?.name === 'NotAllowedError') {
                 setAutoplayBlocked(true);
@@ -2170,7 +2156,7 @@ export default function App() {
         remoteScreenStream.removeEventListener('addtrack', syncMedia);
       };
     }
-  }, [remoteScreenStream, roomState.isHost, screenVolume, isSpeakerMuted, selectedAudioOutput]);
+  }, [remoteScreenStream, roomState.isHost, selectedAudioOutput]);
 
   const handleTogglePin = (userToPin) => {
     if (pinnedUser && pinnedUser.userId === userToPin.userId) {
@@ -4114,15 +4100,18 @@ function RemoteAudioPlayer({ stream, isSpeakerMuted, selectedAudioOutput, onAuto
     const audioEl = audioRef.current;
     if (!audioEl || !stream) return;
 
-    audioEl.srcObject = stream;
+    if (audioEl.srcObject !== stream) {
+      audioEl.srcObject = stream;
+    }
     audioEl.muted = isSpeakerMuted;
 
-    if (selectedAudioOutput && 'setSinkId' in audioEl) {
+    if (selectedAudioOutput && selectedAudioOutput !== 'default' && 'setSinkId' in audioEl) {
       audioEl.setSinkId(selectedAudioOutput).catch(e => console.warn('setSinkId notice:', e));
     }
 
     const tryPlay = () => {
       if (stream.getAudioTracks().length === 0) return;
+      if (!audioEl.paused) return;
       audioEl.play().catch(err => {
         if (err?.name === 'NotAllowedError') {
           onBlockedRef.current?.();
