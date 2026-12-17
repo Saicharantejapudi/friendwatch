@@ -188,6 +188,8 @@ export default function App() {
   const [screenAudioAlert, setScreenAudioAlert] = useState(false);
   const [activeSpeakers, setActiveSpeakers] = useState(new Set());
   const [remoteStreams, setRemoteStreams] = useState({}); // { [peerId]: MediaStream }
+  const [participantAudioSettings, setParticipantAudioSettings] = useState({}); // { [userId]: { volume: 0..1, locallyMuted: boolean } }
+  const [openParticipantMenuId, setOpenParticipantMenuId] = useState(null); // userId for per-friend volume/host popover
 
   // ---------------------------------------------------------------------------
   // HARDWARE MEDIA DEVICES (MIC, CAMERA, SPEAKER SWITCHING)
@@ -1897,6 +1899,8 @@ export default function App() {
     setMainStageView('auto');
     setConnectionStatus('connected');
     setAutoplayBlocked(false);
+    setParticipantAudioSettings({});
+    setOpenParticipantMenuId(null);
     setVirtualBgMode('off');
     setIsBgLoading(false);
     setBgError('');
@@ -2219,6 +2223,32 @@ export default function App() {
     if (remoteScreenAudioRef.current && !roomState.isHost) {
       remoteScreenAudioRef.current.muted = newMutedState;
     }
+  };
+
+  // Per-participant local volume & mute controls (without modifying server state or breaking AEC)
+  const toggleLocalParticipantMute = (targetUserId) => {
+    setParticipantAudioSettings(prev => {
+      const current = prev[targetUserId] || { volume: 1, locallyMuted: false };
+      return {
+        ...prev,
+        [targetUserId]: { ...current, locallyMuted: !current.locallyMuted }
+      };
+    });
+  };
+
+  const setLocalParticipantVolume = (targetUserId, volume) => {
+    const clamped = Math.max(0, Math.min(1, Number(volume)));
+    setParticipantAudioSettings(prev => {
+      const current = prev[targetUserId] || { volume: 1, locallyMuted: false };
+      return {
+        ...prev,
+        [targetUserId]: {
+          ...current,
+          volume: clamped,
+          locallyMuted: clamped === 0 ? true : false
+        }
+      };
+    });
   };
 
   // Sync screen audio volume and mute status for audience
@@ -4144,19 +4174,83 @@ export default function App() {
                     .map(participant => {
                       const stream = participant.peerId ? remoteStreams[participant.peerId] : null;
                       const isSpeaking = participant.peerId && activeSpeakers.has(participant.peerId);
+                      const audioCfg = participantAudioSettings[participant.userId] || { volume: 1, locallyMuted: false };
+                      const isVolumeOpen = openParticipantMenuId === participant.userId;
 
                       return (
                         <div
                           key={participant.socketId}
-                          className={`relative rounded-lg overflow-hidden bg-slate-800 border transition aspect-video flex items-center justify-center group ${
+                          className={`relative rounded-lg overflow-visible bg-slate-800 border transition aspect-video flex items-center justify-center group ${
                             isSpeaking ? 'border-emerald-500 speaker-ring' : 'border-slate-700/60'
                           }`}
                         >
-                          {stream && !participant.isCameraOff ? (
-                            <ParticipantVideo stream={stream} isSpeakerMuted={isSpeakerMuted} />
-                          ) : (
-                            <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center font-bold text-xs text-white shadow-md">
-                              {participant.username[0]?.toUpperCase()}
+                          <div className="w-full h-full rounded-lg overflow-hidden flex items-center justify-center">
+                            {stream && !participant.isCameraOff ? (
+                              <ParticipantVideo stream={stream} isSpeakerMuted={isSpeakerMuted} />
+                            ) : (
+                              <div className="w-8 h-8 rounded-full bg-slate-700 flex items-center justify-center font-bold text-xs text-white shadow-md">
+                                {participant.username[0]?.toUpperCase()}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Top Left: Per-Friend Audio Volume & Local Mute Trigger */}
+                          <div className="absolute top-1 left-1 flex items-center gap-1 z-20">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenParticipantMenuId(isVolumeOpen ? null : participant.userId);
+                              }}
+                              title={`Adjust ${participant.username}'s voice volume (${audioCfg.locallyMuted ? 'Muted' : `${Math.round(audioCfg.volume * 100)}%`})`}
+                              className={`p-1 rounded backdrop-blur-xs transition cursor-pointer ${
+                                audioCfg.locallyMuted
+                                  ? 'bg-rose-600/80 text-white'
+                                  : 'bg-black/60 hover:bg-black/90 text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              {audioCfg.locallyMuted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                            </button>
+                          </div>
+
+                          {/* Floating Per-Participant Volume Popover */}
+                          {isVolumeOpen && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="absolute top-8 left-1 z-30 w-44 p-2.5 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl backdrop-blur-md text-[11px] space-y-2"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span className="font-semibold text-slate-200 truncate max-w-[100px]">{participant.username}</span>
+                                <span className="text-[10px] font-mono text-brand-300">
+                                  {audioCfg.locallyMuted ? 'Muted' : `${Math.round(audioCfg.volume * 100)}%`}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min="0"
+                                max="1"
+                                step="0.05"
+                                value={audioCfg.locallyMuted ? 0 : audioCfg.volume}
+                                onChange={(e) => setLocalParticipantVolume(participant.userId, e.target.value)}
+                                className="w-full h-1 accent-brand-500 bg-slate-700 rounded cursor-pointer"
+                              />
+                              <div className="flex items-center justify-between gap-1">
+                                <button
+                                  onClick={() => toggleLocalParticipantMute(participant.userId)}
+                                  className={`flex-1 py-1 rounded text-[10px] font-medium cursor-pointer transition ${
+                                    audioCfg.locallyMuted
+                                      ? 'bg-emerald-600/30 text-emerald-300 hover:bg-emerald-600/40'
+                                      : 'bg-rose-600/20 text-rose-300 hover:bg-rose-600/30'
+                                  }`}
+                                >
+                                  {audioCfg.locallyMuted ? 'Unmute for me' : 'Mute for me'}
+                                </button>
+                                <button
+                                  onClick={() => setOpenParticipantMenuId(null)}
+                                  className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white text-[10px] cursor-pointer"
+                                >
+                                  ✕
+                                </button>
+                              </div>
                             </div>
                           )}
 
@@ -4350,15 +4444,21 @@ export default function App() {
       </div>
       {/* Dedicated audio receivers for all remote webcam/mic streams so speech is never cut off */}
       <div className="hidden" aria-hidden="true">
-        {Object.entries(remoteStreams).map(([peerId, stream]) => (
-          <RemoteAudioPlayer
-            key={`remote-audio-${peerId}`}
-            stream={stream}
-            isSpeakerMuted={isSpeakerMuted}
-            selectedAudioOutput={selectedAudioOutput}
-            onAutoplayBlocked={() => setAutoplayBlocked(true)}
-          />
-        ))}
+        {Object.entries(remoteStreams).map(([peerId, stream]) => {
+          const participant = roomState.participants.find(p => p.peerId === peerId);
+          const audioCfg = participant ? participantAudioSettings[participant.userId] : null;
+          return (
+            <RemoteAudioPlayer
+              key={`remote-audio-${peerId}`}
+              stream={stream}
+              volume={audioCfg?.volume ?? 1}
+              locallyMuted={!!audioCfg?.locallyMuted}
+              isSpeakerMuted={isSpeakerMuted}
+              selectedAudioOutput={selectedAudioOutput}
+              onAutoplayBlocked={() => setAutoplayBlocked(true)}
+            />
+          );
+        })}
 
         {/* Dedicated audio receiver for Screen Share System / Movie Audio (Full 48kHz Stereo) */}
         {!roomState.isHost && (
@@ -4379,7 +4479,7 @@ export default function App() {
  * Dedicated audio receiver component for remote voice tracks.
  * Handles late-arriving audio tracks, explicit muted state sync, output routing, and autoplay fallback.
  */
-function RemoteAudioPlayer({ stream, isSpeakerMuted, selectedAudioOutput, onAutoplayBlocked }) {
+function RemoteAudioPlayer({ stream, volume = 1, locallyMuted = false, isSpeakerMuted, selectedAudioOutput, onAutoplayBlocked }) {
   const audioRef = useRef(null);
   const onBlockedRef = useRef(onAutoplayBlocked);
 
@@ -4394,7 +4494,8 @@ function RemoteAudioPlayer({ stream, isSpeakerMuted, selectedAudioOutput, onAuto
     if (audioEl.srcObject !== stream) {
       audioEl.srcObject = stream;
     }
-    audioEl.muted = isSpeakerMuted;
+    audioEl.volume = Math.max(0, Math.min(1, volume));
+    audioEl.muted = isSpeakerMuted || locallyMuted;
 
     if (selectedAudioOutput && selectedAudioOutput !== 'default' && 'setSinkId' in audioEl) {
       audioEl.setSinkId(selectedAudioOutput).catch(e => console.warn('setSinkId notice:', e));
@@ -4436,9 +4537,10 @@ function RemoteAudioPlayer({ stream, isSpeakerMuted, selectedAudioOutput, onAuto
 
   useEffect(() => {
     if (audioRef.current) {
-      audioRef.current.muted = isSpeakerMuted;
+      audioRef.current.volume = Math.max(0, Math.min(1, volume));
+      audioRef.current.muted = isSpeakerMuted || locallyMuted;
     }
-  }, [isSpeakerMuted]);
+  }, [volume, locallyMuted, isSpeakerMuted]);
 
   return (
     <audio
@@ -4446,7 +4548,7 @@ function RemoteAudioPlayer({ stream, isSpeakerMuted, selectedAudioOutput, onAuto
       data-participant-audio="true"
       autoPlay
       playsInline
-      muted={isSpeakerMuted}
+      muted={isSpeakerMuted || locallyMuted}
     />
   );
 }
