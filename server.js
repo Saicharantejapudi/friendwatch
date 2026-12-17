@@ -14,6 +14,7 @@
 
 import express from 'express';
 import http from 'http';
+import { EventEmitter } from 'events';
 import { Server as SocketIOServer } from 'socket.io';
 import { ExpressPeerServer } from 'peer';
 import cors from 'cors';
@@ -229,6 +230,7 @@ async function dbCreateUser({ username, email, passwordHash }) {
 // 2. EXPRESS & SOCKET.IO SETUP
 // -------------------------------------------------------------
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 app.use(cors({
@@ -238,7 +240,11 @@ app.use(cors({
 }));
 app.use(express.json());
 
-// Initialize Socket.io Server with multi-transport support
+// Grace period before removing a temporarily disconnected user from a room (handles Wi-Fi/mobile lags)
+const RECONNECT_GRACE_MS = 25000;
+
+// Initialize Socket.io Server with multi-transport support.
+// destroyUpgrade: false prevents Engine.IO from closing PeerJS WebSocket upgrades.
 const io = new SocketIOServer(server, {
   cors: {
     origin: '*',
@@ -247,14 +253,32 @@ const io = new SocketIOServer(server, {
   },
   transports: ['polling', 'websocket'],
   allowEIO3: true,
-  pingTimeout: 60000,
-  pingInterval: 25000
+  destroyUpgrade: false,
+  pingTimeout: 45000,
+  pingInterval: 15000,
+  connectTimeout: 30000
+});
+
+// Route WebSocket upgrade requests cleanly between Socket.IO (/socket.io) and PeerJS (/peerjs)
+// so PeerJS's `ws` server never aborts Socket.IO WebSocket upgrades with HTTP 400.
+const peerUpgradeProxy = new EventEmitter();
+server.on('listening', () => peerUpgradeProxy.emit('listening'));
+server.on('error', (err) => peerUpgradeProxy.emit('error', err));
+server.on('upgrade', (req, socket, head) => {
+  const pathname = (req.url || '').split('?')[0];
+  if (pathname.startsWith('/peerjs')) {
+    peerUpgradeProxy.emit('upgrade', req, socket, head);
+  } else if (!pathname.startsWith('/socket.io')) {
+    socket.destroy();
+  }
 });
 
 // Mount integrated PeerJS Server
-const peerServer = ExpressPeerServer(server, {
-  debug: true,
-  path: '/'
+const peerServer = ExpressPeerServer(peerUpgradeProxy, {
+  debug: process.env.NODE_ENV !== 'production',
+  path: '/',
+  proxied: true,
+  alive_timeout: 90000
 });
 app.use('/peerjs', peerServer);
 
@@ -266,8 +290,46 @@ peerServer.on('disconnect', (client) => {
   console.log(`[PeerJS] Client disconnected with Peer ID: ${client.getId()}`);
 });
 
+peerServer.on('error', (err) => {
+  console.warn(`[PeerJS] Server notice:`, err?.message || err);
+});
+
 // In-Memory Room Map
 const rooms = new Map();
+
+// Build WebRTC ICE server list (supports optional TURN configuration via environment variables)
+function getIceServers() {
+  if (process.env.ICE_SERVERS_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    } catch (err) {
+      console.warn('⚠️ Invalid ICE_SERVERS_JSON format, falling back to defaults:', err.message);
+    }
+  }
+
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ];
+
+  if (process.env.TURN_URLS) {
+    const urls = process.env.TURN_URLS.split(',').map(u => u.trim()).filter(Boolean);
+    if (urls.length > 0) {
+      const turnEntry = { urls };
+      if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+      servers.push(turnEntry);
+    }
+  }
+
+  return servers;
+}
 
 /**
  * JWT Authentication Middleware
@@ -458,6 +520,14 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
 });
 
 /**
+ * GET /api/ice-servers
+ * Returns STUN/TURN ICE server configuration for WebRTC PeerJS connections
+ */
+app.get('/api/ice-servers', authenticateToken, (req, res) => {
+  res.json({ iceServers: getIceServers() });
+});
+
+/**
  * GET /api/rooms/:roomId
  */
 app.get('/api/rooms/:roomId', authenticateToken, (req, res) => {
@@ -486,6 +556,103 @@ app.get('/api/rooms/:roomId', authenticateToken, (req, res) => {
 // 4. SOCKET.IO REAL-TIME SIGNALING & ROOM MANAGEMENT
 // -------------------------------------------------------------
 
+function findParticipantByUserId(room, userId) {
+  for (const [sockId, participant] of room.participants.entries()) {
+    if (participant.userId === userId) {
+      return [sockId, participant];
+    }
+  }
+  return null;
+}
+
+function clearDisconnectGrace(room, userId) {
+  if (!room.disconnectTimers) return;
+  const timer = room.disconnectTimers.get(userId);
+  if (timer) {
+    clearTimeout(timer);
+    room.disconnectTimers.delete(userId);
+  }
+}
+
+function destroyRoomIfEmpty(room) {
+  if (room.participants.size === 0) {
+    if (room.disconnectTimers) {
+      for (const timer of room.disconnectTimers.values()) {
+        clearTimeout(timer);
+      }
+      room.disconnectTimers.clear();
+    }
+    rooms.delete(room.roomId);
+    console.log(`[Room Destroyed] Room ${room.roomId} is now empty and cleaned up.`);
+    return true;
+  }
+  return false;
+}
+
+function finalizeParticipantDeparture(room, socketId, { announce = true } = {}) {
+  if (!room) return;
+  const leavingParticipant = room.participants.get(socketId);
+  if (!leavingParticipant) {
+    destroyRoomIfEmpty(room);
+    return;
+  }
+
+  clearDisconnectGrace(room, leavingParticipant.userId);
+  room.participants.delete(socketId);
+
+  io.to(room.roomId).emit('user-left', {
+    socketId,
+    peerId: leavingParticipant.peerId,
+    userId: leavingParticipant.userId,
+    username: leavingParticipant.username,
+    remainingCount: room.participants.size
+  });
+
+  if (announce) {
+    io.to(room.roomId).emit('chat-message', {
+      id: 'sys_' + Date.now(),
+      isSystem: true,
+      text: `${leavingParticipant.username} left the party.`,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    });
+  }
+
+  if (room.hostSocketId === socketId) {
+    if (room.isScreenSharing) {
+      room.isScreenSharing = false;
+      room.screenSharingPeerId = null;
+      io.to(room.roomId).emit('screen-share-stopped');
+    }
+
+    if (room.participants.size > 0) {
+      const entries = Array.from(room.participants.entries());
+      const preferred = entries.find(([, p]) => !p.isReconnecting) || entries[0];
+      const [newHostSocketId, newHostInfo] = preferred;
+      room.hostId = newHostInfo.userId;
+      room.hostUsername = newHostInfo.username;
+      room.hostSocketId = newHostSocketId;
+      newHostInfo.isHost = true;
+
+      io.to(room.roomId).emit('host-changed', {
+        newHostSocketId,
+        newHostUserId: newHostInfo.userId,
+        newHostUsername: newHostInfo.username
+      });
+
+      io.to(room.roomId).emit('chat-message', {
+        id: 'sys_' + Date.now(),
+        isSystem: true,
+        text: `${newHostInfo.username} is now the Host of the room.`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+    } else {
+      destroyRoomIfEmpty(room);
+    }
+  } else {
+    destroyRoomIfEmpty(room);
+  }
+}
+
 io.use((socket, next) => {
   const token = socket.handshake.auth?.token || socket.handshake.headers?.token;
   if (!token) {
@@ -503,8 +670,7 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   console.log(`[Socket] User connected: ${socket.user.username} (${socket.id})`);
-
-  let currentRoomId = null;
+  socket.data.currentRoomId = null;
 
   socket.on('create-room', ({ roomName, maxParticipants }, callback) => {
     try {
@@ -524,6 +690,7 @@ io.on('connection', (socket) => {
         screenSharingPeerId: null,
         participants: new Map(),
         pendingRequests: new Map(),
+        disconnectTimers: new Map(),
         maxParticipants: capacity,
         isLocked: false,
         createdAt: new Date().toISOString()
@@ -554,11 +721,73 @@ io.on('connection', (socket) => {
         return socket.emit('error', { message: 'Room does not exist' });
       }
 
+      const existingEntry = findParticipantByUserId(room, socket.user.id);
       const isHost = (room.hostId === socket.user.id);
       const max = room.maxParticipants || DEFAULT_MAX_PARTICIPANTS;
 
+      // Handle rapid rejoin / browser refresh by an existing participant without double-counting
+      if (existingEntry) {
+        const [oldSocketId, existingInfo] = existingEntry;
+        const oldPeerId = existingInfo.peerId;
+        clearDisconnectGrace(room, socket.user.id);
+
+        if (oldSocketId !== socket.id) {
+          room.participants.delete(oldSocketId);
+          const oldSock = io.sockets.sockets.get(oldSocketId);
+          if (oldSock) {
+            oldSock.leave(roomId);
+            oldSock.data.currentRoomId = null;
+          }
+        }
+
+        const updatedInfo = {
+          ...existingInfo,
+          socketId: socket.id,
+          peerId: peerId || existingInfo.peerId || null,
+          isHost,
+          isReconnecting: false
+        };
+        room.participants.set(socket.id, updatedInfo);
+        socket.data.currentRoomId = roomId;
+        socket.join(roomId);
+
+        if (isHost) {
+          room.hostSocketId = socket.id;
+          // Fresh page join by host invalidates previous screen share stream
+          if (room.isScreenSharing) {
+            room.isScreenSharing = false;
+            room.screenSharingPeerId = null;
+            socket.to(roomId).emit('screen-share-stopped');
+          }
+        }
+
+        console.log(`[User Re-joined] ${socket.user.username} replaced socket ${oldSocketId} -> ${socket.id} in ${roomId}`);
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            status: 'admitted',
+            roomId,
+            roomName: room.roomName,
+            isHost,
+            maxParticipants: max,
+            isLocked: !!room.isLocked,
+            isScreenSharing: room.isScreenSharing,
+            screenSharingPeerId: room.screenSharingPeerId,
+            participants: Array.from(room.participants.values())
+          });
+        }
+
+        socket.to(roomId).emit('participant-reconnected', {
+          oldSocketId,
+          oldPeerId,
+          participant: updatedInfo
+        });
+        return;
+      }
+
       // 1. Security Check: Locked room
-      if (room.isLocked && !isHost && !room.participants.has(socket.id)) {
+      if (room.isLocked && !isHost) {
         if (typeof callback === 'function') {
           return callback({
             success: false,
@@ -569,7 +798,7 @@ io.on('connection', (socket) => {
       }
 
       // 2. Capacity Check: Maximum participants
-      if (room.participants.size >= max && !room.participants.has(socket.id)) {
+      if (room.participants.size >= max) {
         console.warn(`[Room Full] User ${socket.user.username} rejected from room ${roomId} (Max ${max})`);
         if (typeof callback === 'function') {
           return callback({
@@ -583,10 +812,17 @@ io.on('connection', (socket) => {
       // 3. WAITING ROOM / HOST KNOCKING APPROVAL:
       // First 2 members (Host + 1st Friend, i.e. participants.size < 2 or isHost) enter directly without objection!
       // From 3rd member onwards (participants.size >= 2 and not host), host acceptance is strictly required.
-      if (!isHost && !room.participants.has(socket.id) && room.participants.size >= 2) {
+      if (!isHost && room.participants.size >= 2) {
         console.log(`[Knock / Waiting Room] User ${socket.user.username} is knocking on room ${roomId} (Current count: ${room.participants.size})`);
 
-        currentRoomId = roomId;
+        // Clean any stale pending request from same userId
+        for (const [reqId, reqObj] of room.pendingRequests.entries()) {
+          if (reqObj.userId === socket.user.id) {
+            room.pendingRequests.delete(reqId);
+          }
+        }
+
+        socket.data.currentRoomId = roomId;
         room.pendingRequests.set(socket.id, {
           socketId: socket.id,
           userId: socket.user.id,
@@ -620,7 +856,7 @@ io.on('connection', (socket) => {
       }
 
       // 4. Direct Entry (Host or 2nd member)
-      currentRoomId = roomId;
+      socket.data.currentRoomId = roomId;
       socket.join(roomId);
 
       if (isHost) {
@@ -635,6 +871,7 @@ io.on('connection', (socket) => {
         isHost,
         isMuted: false,
         isCameraOff: false,
+        isReconnecting: false,
         joinedAt: new Date().toISOString()
       };
 
@@ -643,7 +880,7 @@ io.on('connection', (socket) => {
       console.log(`[User Joined] ${socket.user.username} (${isHost ? 'HOST' : 'AUDIENCE'}) joined ${roomId} with PeerID: ${peerId}`);
 
       const existingParticipants = Array.from(room.participants.values());
-      
+
       if (typeof callback === 'function') {
         callback({
           success: true,
@@ -686,8 +923,178 @@ io.on('connection', (socket) => {
     }
   });
 
+  // Seamless silent room recovery after transient Socket.IO disconnect/reconnect
+  socket.on('rejoin-room', ({ roomId, peerId }, callback) => {
+    try {
+      const room = rooms.get(roomId);
+      if (!room) {
+        if (typeof callback === 'function') callback({ success: false, error: 'Room has ended.' });
+        return;
+      }
+
+      clearDisconnectGrace(room, socket.user.id);
+
+      const existingEntry = findParticipantByUserId(room, socket.user.id);
+      const max = room.maxParticipants || DEFAULT_MAX_PARTICIPANTS;
+
+      if (existingEntry) {
+        const [oldSocketId, existingInfo] = existingEntry;
+        const oldPeerId = existingInfo.peerId;
+
+        if (oldSocketId !== socket.id) {
+          room.participants.delete(oldSocketId);
+          const oldSock = io.sockets.sockets.get(oldSocketId);
+          if (oldSock) {
+            oldSock.leave(roomId);
+            oldSock.data.currentRoomId = null;
+          }
+        }
+
+        const isHost = room.hostId === socket.user.id;
+        const updatedInfo = {
+          ...existingInfo,
+          socketId: socket.id,
+          peerId: peerId || existingInfo.peerId || null,
+          isHost,
+          isReconnecting: false
+        };
+        room.participants.set(socket.id, updatedInfo);
+        socket.data.currentRoomId = roomId;
+        socket.join(roomId);
+
+        if (isHost) {
+          room.hostSocketId = socket.id;
+          if (room.isScreenSharing && peerId) {
+            room.screenSharingPeerId = peerId;
+          }
+        }
+
+        console.log(`[Socket Rejoined] ${socket.user.username} restored in ${roomId} (${oldSocketId} -> ${socket.id})`);
+
+        if (oldSocketId !== socket.id || (peerId && oldPeerId !== peerId)) {
+          socket.to(roomId).emit('participant-reconnected', {
+            oldSocketId,
+            oldPeerId,
+            participant: updatedInfo
+          });
+        }
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            status: 'admitted',
+            roomId: room.roomId,
+            roomName: room.roomName,
+            isHost,
+            maxParticipants: max,
+            isLocked: !!room.isLocked,
+            isScreenSharing: room.isScreenSharing,
+            screenSharingPeerId: room.screenSharingPeerId,
+            participants: Array.from(room.participants.values())
+          });
+        }
+        return;
+      }
+
+      // Check if user was waiting in the lobby/knock queue
+      for (const [reqId, reqObj] of room.pendingRequests.entries()) {
+        if (reqObj.userId === socket.user.id) {
+          room.pendingRequests.delete(reqId);
+          socket.data.currentRoomId = roomId;
+          room.pendingRequests.set(socket.id, {
+            ...reqObj,
+            socketId: socket.id,
+            peerId: peerId || reqObj.peerId,
+            socket
+          });
+          if (typeof callback === 'function') {
+            callback({
+              success: true,
+              status: 'waiting_approval',
+              roomId: room.roomId,
+              roomName: room.roomName,
+              hostUsername: room.hostUsername,
+              maxParticipants: max
+            });
+          }
+          return;
+        }
+      }
+
+      // Grace period expired while offline: allow re-entry if room isn't full or locked
+      if (!room.isLocked && room.participants.size < max) {
+        const isHost = room.hostId === socket.user.id;
+        socket.data.currentRoomId = roomId;
+        socket.join(roomId);
+        if (isHost) room.hostSocketId = socket.id;
+
+        const participantInfo = {
+          socketId: socket.id,
+          userId: socket.user.id,
+          username: socket.user.username,
+          peerId: peerId || null,
+          isHost,
+          isMuted: false,
+          isCameraOff: false,
+          isReconnecting: false,
+          joinedAt: new Date().toISOString()
+        };
+        room.participants.set(socket.id, participantInfo);
+
+        socket.to(roomId).emit('user-joined', {
+          participant: participantInfo,
+          participantsCount: room.participants.size
+        });
+
+        if (typeof callback === 'function') {
+          callback({
+            success: true,
+            status: 'admitted',
+            roomId: room.roomId,
+            roomName: room.roomName,
+            isHost,
+            maxParticipants: max,
+            isLocked: !!room.isLocked,
+            isScreenSharing: room.isScreenSharing,
+            screenSharingPeerId: room.screenSharingPeerId,
+            participants: Array.from(room.participants.values())
+          });
+        }
+        return;
+      }
+
+      if (typeof callback === 'function') {
+        callback({ success: false, error: 'Unable to rejoin room (locked or full).' });
+      }
+    } catch (err) {
+      console.error('Error rejoining room:', err);
+      if (typeof callback === 'function') {
+        callback({ success: false, error: 'Failed to rejoin room.' });
+      }
+    }
+  });
+
+  // Explicit leave action from user clicking "Leave Party"
+  socket.on('leave-room', () => {
+    const roomId = socket.data.currentRoomId;
+    if (!roomId) return;
+    const room = rooms.get(roomId);
+    socket.data.currentRoomId = null;
+    socket.leave(roomId);
+
+    if (!room) return;
+    if (room.pendingRequests && room.pendingRequests.has(socket.id)) {
+      room.pendingRequests.delete(socket.id);
+      if (room.hostSocketId) {
+        io.to(room.hostSocketId).emit('join-request-cancelled', { requestId: socket.id });
+      }
+    }
+    finalizeParticipantDeparture(room, socket.id, { announce: true });
+  });
+
   // Host accepts or rejects pending applicant from waiting room
   socket.on('respond-join-request', ({ requestId, approved }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -716,6 +1123,7 @@ io.on('connection', (socket) => {
         return;
       }
 
+      targetSocket.data.currentRoomId = room.roomId;
       targetSocket.join(room.roomId);
 
       const participantInfo = {
@@ -726,6 +1134,7 @@ io.on('connection', (socket) => {
         isHost: false,
         isMuted: false,
         isCameraOff: false,
+        isReconnecting: false,
         joinedAt: new Date().toISOString()
       };
 
@@ -776,6 +1185,7 @@ io.on('connection', (socket) => {
 
   // Applicant cancels their pending knock
   socket.on('cancel-join-request', () => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -790,6 +1200,7 @@ io.on('connection', (socket) => {
 
   // Host security control: Kick participant
   socket.on('kick-participant', ({ targetSocketId }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -810,6 +1221,7 @@ io.on('connection', (socket) => {
       return;
     }
 
+    clearDisconnectGrace(room, targetParticipant.userId);
     room.participants.delete(targetSocketId);
 
     // Notify the kicked participant
@@ -820,6 +1232,7 @@ io.on('connection', (socket) => {
     const targetSocket = io.sockets.sockets.get(targetSocketId);
     if (targetSocket) {
       targetSocket.leave(currentRoomId);
+      targetSocket.data.currentRoomId = null;
     }
 
     // Broadcast left event
@@ -843,6 +1256,7 @@ io.on('connection', (socket) => {
 
   // Host security control: Toggle lock room
   socket.on('toggle-lock-room', (callback) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -868,22 +1282,28 @@ io.on('connection', (socket) => {
   });
 
   socket.on('update-peer-id', ({ peerId, roomId }) => {
-    const targetRoomId = roomId || currentRoomId;
+    const targetRoomId = roomId || socket.data.currentRoomId;
     if (!targetRoomId) return;
     const room = rooms.get(targetRoomId);
     if (!room) return;
 
     const participant = room.participants.get(socket.id);
     if (participant) {
+      const oldPeerId = participant.peerId;
       participant.peerId = peerId;
+      if (room.hostId === socket.user.id && room.isScreenSharing) {
+        room.screenSharingPeerId = peerId;
+      }
       socket.to(targetRoomId).emit('peer-id-updated', {
         socketId: socket.id,
+        oldPeerId,
         peerId
       });
     }
   });
 
   socket.on('start-screen-share', ({ screenPeerId }, callback) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -896,6 +1316,7 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const wasAlreadySharing = room.isScreenSharing;
     room.isScreenSharing = true;
     room.screenSharingPeerId = screenPeerId;
 
@@ -906,12 +1327,14 @@ io.on('connection', (socket) => {
       peerId: screenPeerId
     });
 
-    io.to(currentRoomId).emit('chat-message', {
-      id: 'sys_' + Date.now(),
-      isSystem: true,
-      text: `Host ${socket.user.username} started sharing their screen. Grab your popcorn!`,
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    });
+    if (!wasAlreadySharing) {
+      io.to(currentRoomId).emit('chat-message', {
+        id: 'sys_' + Date.now(),
+        isSystem: true,
+        text: `Host ${socket.user.username} started sharing their screen. Grab your popcorn!`,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      });
+    }
 
     if (typeof callback === 'function') {
       callback({ success: true });
@@ -919,6 +1342,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('stop-screen-share', () => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -941,6 +1365,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('media-status-change', ({ isMuted, isCameraOff }) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -959,6 +1384,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('send-chat-message', ({ text }) => {
+    const currentRoomId = socket.data.currentRoomId;
     if (!currentRoomId || !text) return;
     const room = rooms.get(currentRoomId);
     if (!room) return;
@@ -987,76 +1413,49 @@ io.on('connection', (socket) => {
     io.to(currentRoomId).emit('chat-message', message);
   });
 
-  socket.on('disconnect', () => {
-    console.log(`[Socket] User disconnected: ${socket.user?.username} (${socket.id})`);
+  socket.on('disconnect', (reason) => {
+    const currentRoomId = socket.data.currentRoomId;
+    console.log(`[Socket] User disconnected: ${socket.user?.username} (${socket.id}), reason: ${reason}`);
 
-    if (currentRoomId) {
-      const room = rooms.get(currentRoomId);
-      if (room) {
-        // Clean up from pending requests if user was in waiting room
-        if (room.pendingRequests && room.pendingRequests.has(socket.id)) {
-          room.pendingRequests.delete(socket.id);
-          if (room.hostSocketId) {
-            io.to(room.hostSocketId).emit('join-request-cancelled', { requestId: socket.id });
-          }
-        }
+    if (!currentRoomId) return;
+    const room = rooms.get(currentRoomId);
+    if (!room) return;
 
-        const leavingParticipant = room.participants.get(socket.id);
-        room.participants.delete(socket.id);
-
-        if (leavingParticipant) {
-          socket.to(currentRoomId).emit('user-left', {
-            socketId: socket.id,
-            peerId: leavingParticipant.peerId,
-            userId: leavingParticipant.userId,
-            username: leavingParticipant.username,
-            remainingCount: room.participants.size
-          });
-
-          io.to(currentRoomId).emit('chat-message', {
-            id: 'sys_' + Date.now(),
-            isSystem: true,
-            text: `${leavingParticipant.username} left the party.`,
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-          });
-        }
-
-        if (room.hostSocketId === socket.id) {
-          if (room.isScreenSharing) {
-            room.isScreenSharing = false;
-            room.screenSharingPeerId = null;
-            io.to(currentRoomId).emit('screen-share-stopped');
-          }
-
-          if (room.participants.size > 0) {
-            const [newHostSocketId, newHostInfo] = room.participants.entries().next().value;
-            room.hostId = newHostInfo.userId;
-            room.hostUsername = newHostInfo.username;
-            room.hostSocketId = newHostSocketId;
-            newHostInfo.isHost = true;
-
-            io.to(currentRoomId).emit('host-changed', {
-              newHostSocketId,
-              newHostUserId: newHostInfo.userId,
-              newHostUsername: newHostInfo.username
-            });
-
-            io.to(currentRoomId).emit('chat-message', {
-              id: 'sys_' + Date.now(),
-              isSystem: true,
-              text: `${newHostInfo.username} is now the Host of the room.`,
-              timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-            });
-          } else {
-            rooms.delete(currentRoomId);
-            console.log(`[Room Destroyed] Room ${currentRoomId} is now empty and cleaned up.`);
-          }
-        } else if (room.participants.size === 0) {
-          rooms.delete(currentRoomId);
-          console.log(`[Room Destroyed] Room ${currentRoomId} is now empty and cleaned up.`);
-        }
+    // Clean up from pending requests if user was in waiting room
+    if (room.pendingRequests && room.pendingRequests.has(socket.id)) {
+      room.pendingRequests.delete(socket.id);
+      if (room.hostSocketId) {
+        io.to(room.hostSocketId).emit('join-request-cancelled', { requestId: socket.id });
       }
     }
+
+    const leavingParticipant = room.participants.get(socket.id);
+    if (!leavingParticipant) {
+      destroyRoomIfEmpty(room);
+      return;
+    }
+
+    // Explicit disconnect from client -> remove immediately
+    if (reason === 'client namespace disconnect') {
+      finalizeParticipantDeparture(room, socket.id, { announce: true });
+      return;
+    }
+
+    // Transient network lag / transport drop -> hold spot for RECONNECT_GRACE_MS before evicting
+    leavingParticipant.isReconnecting = true;
+    clearDisconnectGrace(room, leavingParticipant.userId);
+    console.log(`[Grace Period] Holding ${leavingParticipant.username} in ${currentRoomId} for ${RECONNECT_GRACE_MS / 1000}s`);
+
+    const timer = setTimeout(() => {
+      const activeRoom = rooms.get(currentRoomId);
+      if (!activeRoom) return;
+      if (activeRoom.participants.has(socket.id)) {
+        console.log(`[Grace Expired] Removing ${leavingParticipant.username} from ${currentRoomId}`);
+        finalizeParticipantDeparture(activeRoom, socket.id, { announce: true });
+      }
+    }, RECONNECT_GRACE_MS);
+
+    room.disconnectTimers.set(leavingParticipant.userId, timer);
   });
 });
 
