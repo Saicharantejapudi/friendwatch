@@ -17,6 +17,7 @@ import Peer from 'peerjs';
 import { VirtualBackgroundProcessor, VIRTUAL_BG_PRESETS } from './virtualBackground';
 import ReactionOverlay, { REACTION_EMOJIS } from './components/ReactionOverlay';
 import SyncedMediaPlayer from './components/SyncedMediaPlayer';
+import NetworkStatsModal from './components/NetworkStatsModal';
 import {
   MonitorPlay,
   MonitorOff,
@@ -64,7 +65,8 @@ import {
   Volume1,
   Keyboard,
   Globe,
-  X
+  X,
+  Activity
 } from 'lucide-react';
 
 const PTT_KEY_OPTIONS = [
@@ -257,6 +259,14 @@ export default function App() {
   const [isQualityDropdownOpen, setIsQualityDropdownOpen] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState('connected'); // 'connected' | 'reconnecting' | 'disconnected'
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [isStatsModalOpen, setIsStatsModalOpen] = useState(false);
+  const [networkStats, setNetworkStats] = useState({
+    peers: [],
+    maxRttMs: null,
+    maxLossPct: 0,
+    label: 'Ready',
+    pillCls: 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800'
+  });
 
   // ---------------------------------------------------------------------------
   // REFS FOR SOCKET, PEER, AUDIO ANALYZERS & MEDIA ELEMENTS
@@ -284,6 +294,7 @@ export default function App() {
   const bgProcessorRef = useRef(null);
   const virtualBgModeRef = useRef(virtualBgMode);
   const duckReleaseTimerRef = useRef(null);
+  const prevPeerByteStatsRef = useRef({});
 
   useEffect(() => {
     virtualBgModeRef.current = virtualBgMode;
@@ -2046,6 +2057,15 @@ export default function App() {
     setMainStageView('auto');
     setConnectionStatus('connected');
     setAutoplayBlocked(false);
+    setIsStatsModalOpen(false);
+    prevPeerByteStatsRef.current = {};
+    setNetworkStats({
+      peers: [],
+      maxRttMs: null,
+      maxLossPct: 0,
+      label: 'Ready',
+      pillCls: 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800'
+    });
     setHostNoticeToast(null);
     setParticipantAudioSettings({});
     setOpenParticipantMenuId(null);
@@ -2086,6 +2106,148 @@ export default function App() {
     });
     socketRef.current?.emit('stop-screen-share');
   }, [cleanupPeerCall]);
+
+  // Poll RTCPeerConnection.getStats() to measure RTT, jitter, packet loss, bitrate, and P2P vs. TURN route
+  const collectNetworkStats = useCallback(async () => {
+    const entries = Object.entries(peerConnectionsRef.current || {});
+    if (entries.length === 0) {
+      prevPeerByteStatsRef.current = {};
+      setNetworkStats({
+        peers: [],
+        maxRttMs: null,
+        maxLossPct: 0,
+        label: 'Ready',
+        pillCls: 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800'
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const participants = roomStateRef.current?.participants || [];
+    const activeKeys = new Set(entries.map(([k]) => k));
+    Object.keys(prevPeerByteStatsRef.current).forEach((k) => {
+      if (!activeKeys.has(k)) delete prevPeerByteStatsRef.current[k];
+    });
+
+    const peerRows = await Promise.all(
+      entries.map(async ([key, call]) => {
+        const pc = call?.peerConnection;
+        const isScreen = key.startsWith('screen-');
+        const rawPeerId = isScreen ? key.slice(7) : key;
+        const participant = participants.find(p => p.peerId === rawPeerId);
+        const username = participant?.username || `Peer ${rawPeerId.slice(0, 6)}`;
+        const streamKind = isScreen ? 'Screen Share' : 'Voice & Cam';
+
+        if (!pc || typeof pc.getStats !== 'function' || pc.connectionState === 'closed') {
+          return null;
+        }
+
+        try {
+          const report = await pc.getStats();
+          let activePair = null;
+          let bytesSent = 0;
+          let bytesReceived = 0;
+          let packetsReceived = 0;
+          let packetsLost = 0;
+          let maxJitterMs = null;
+
+          report.forEach((stat) => {
+            if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+              activePair = report.get(stat.selectedCandidatePairId) || activePair;
+            } else if (!activePair && stat.type === 'candidate-pair' && (stat.selected || (stat.nominated && stat.state === 'succeeded'))) {
+              activePair = stat;
+            } else if (stat.type === 'inbound-rtp' && !stat.isRemote) {
+              bytesReceived += stat.bytesReceived || 0;
+              packetsReceived += stat.packetsReceived || 0;
+              packetsLost += Math.max(0, stat.packetsLost || 0);
+              if (typeof stat.jitter === 'number' && Number.isFinite(stat.jitter)) {
+                const jMs = Math.round(stat.jitter * 1000);
+                maxJitterMs = maxJitterMs === null ? jMs : Math.max(maxJitterMs, jMs);
+              }
+            } else if (stat.type === 'outbound-rtp' && !stat.isRemote) {
+              bytesSent += stat.bytesSent || 0;
+            }
+          });
+
+          let rttMs = null;
+          let routeType = 'Negotiating';
+          if (activePair) {
+            if (typeof activePair.currentRoundTripTime === 'number' && Number.isFinite(activePair.currentRoundTripTime)) {
+              rttMs = Math.round(activePair.currentRoundTripTime * 1000);
+            }
+            const localCand = activePair.localCandidateId ? report.get(activePair.localCandidateId) : null;
+            const remoteCand = activePair.remoteCandidateId ? report.get(activePair.remoteCandidateId) : null;
+            const localType = localCand?.candidateType;
+            const remoteType = remoteCand?.candidateType;
+            if (localType === 'relay' || remoteType === 'relay') {
+              routeType = 'TURN Relay';
+            } else if (localType === 'srflx' || remoteType === 'srflx' || localType === 'prflx' || remoteType === 'prflx') {
+              routeType = 'STUN P2P';
+            } else if (localType === 'host' || remoteType === 'host') {
+              routeType = 'Direct P2P';
+            }
+          }
+
+          const prev = prevPeerByteStatsRef.current[key];
+          let upKbps = 0;
+          let downKbps = 0;
+          if (prev && now - prev.timestamp > 250) {
+            const dtSec = (now - prev.timestamp) / 1000;
+            upKbps = Math.max(0, Math.round(((bytesSent - prev.bytesSent) * 8) / (dtSec * 1000)));
+            downKbps = Math.max(0, Math.round(((bytesReceived - prev.bytesReceived) * 8) / (dtSec * 1000)));
+          }
+          prevPeerByteStatsRef.current[key] = { bytesSent, bytesReceived, timestamp: now };
+
+          const totalPackets = packetsReceived + packetsLost;
+          const lossPct = totalPackets > 0 ? +((packetsLost / totalPackets) * 100).toFixed(1) : 0;
+
+          return {
+            key,
+            username,
+            streamKind,
+            routeType,
+            rttMs,
+            jitterMs: maxJitterMs,
+            lossPct,
+            upKbps,
+            downKbps,
+            iceState: pc.iceConnectionState,
+            connState: pc.connectionState
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const peers = peerRows.filter(Boolean);
+    const validRtts = peers.map(p => p.rttMs).filter(v => v !== null);
+    const maxRttMs = validRtts.length > 0 ? Math.max(...validRtts) : null;
+    const maxLossPct = peers.length > 0 ? Math.max(...peers.map(p => p.lossPct || 0)) : 0;
+
+    let label = 'Good';
+    let pillCls = 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25';
+
+    if (peers.length === 0) {
+      label = 'Ready';
+      pillCls = 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800';
+    } else if (peers.some(p => p.iceState === 'failed' || p.iceState === 'disconnected') || (maxRttMs !== null && maxRttMs >= 260) || maxLossPct >= 5) {
+      label = 'Poor';
+      pillCls = 'bg-rose-500/15 text-rose-300 border-rose-500/40 hover:bg-rose-500/25';
+    } else if ((maxRttMs !== null && maxRttMs >= 130) || maxLossPct >= 2 || maxRttMs === null) {
+      label = maxRttMs === null ? 'Syncing' : 'Fair';
+      pillCls = 'bg-amber-500/15 text-amber-300 border-amber-500/40 hover:bg-amber-500/25';
+    }
+
+    setNetworkStats({ peers, maxRttMs, maxLossPct, label, pillCls });
+  }, []);
+
+  useEffect(() => {
+    if (!roomState.roomId) return;
+    collectNetworkStats();
+    const timer = setInterval(collectNetworkStats, 3500);
+    return () => clearInterval(timer);
+  }, [roomState.roomId, isStatsModalOpen, collectNetworkStats]);
 
   const handleToggleScreenShare = async () => {
     if (!roomState.isHost) {
@@ -3372,6 +3534,21 @@ export default function App() {
             <Users className="w-3.5 h-3.5 text-brand-400" />
             <span>{roomState.participants.length} / {roomState.maxParticipants || 6}</span>
           </div>
+
+          {/* WebRTC Network Health Indicator Pill */}
+          <button
+            onClick={() => {
+              collectNetworkStats();
+              setIsStatsModalOpen(true);
+            }}
+            title="View live WebRTC connection stats (Ping, Jitter, Packet Loss, P2P / TURN route)"
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs font-medium transition cursor-pointer ${networkStats.pillCls}`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span className="font-mono">
+              {networkStats.maxRttMs !== null ? `${networkStats.maxRttMs}ms` : networkStats.label}
+            </span>
+          </button>
 
           {/* Host Lock Room Control */}
           {roomState.isHost ? (
@@ -5046,6 +5223,20 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* WebRTC Connection Stats & Network Health Modal */}
+      <NetworkStatsModal
+        isOpen={isStatsModalOpen}
+        onClose={() => setIsStatsModalOpen(false)}
+        peers={networkStats.peers}
+        summary={networkStats}
+        socketStatus={connectionStatus}
+        hasTurnConfigured={(iceServersRef.current || []).some(srv => {
+          const urls = Array.isArray(srv?.urls) ? srv.urls : [srv?.urls];
+          return urls.some(u => typeof u === 'string' && (u.startsWith('turn:') || u.startsWith('turns:')));
+        })}
+        onRefreshNow={collectNetworkStats}
+      />
 
       {/* Dedicated audio receivers for all remote webcam/mic streams so speech is never cut off */}
       <div className="hidden" aria-hidden="true">
